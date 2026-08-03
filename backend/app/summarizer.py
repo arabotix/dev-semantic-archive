@@ -49,14 +49,6 @@ JSON 포맷 예시:
             messages=[{"role": "user", "content": prompt}],
         )
 
-        print("\n================ [Claude API Raw Response] ================")
-        print(f"Content Block 갯수: {len(response.content)}")
-        for idx, block in enumerate(response.content):
-            print(f"Block {idx} type: {block.type}")
-            if block.type == "text":
-                print(f"Text: {block.text}")
-        print("===========================================================\n")
-
         result_text = "".join(
             block.text for block in response.content if block.type == "text"
         ).strip()
@@ -72,6 +64,5 @@ JSON 포맷 예시:
             return json.loads(result_text)
 
     except Exception as e:
-        print("\n================ 상세 에러 ================")
         traceback.print_exc()
         return {"summary": ["요약 생성 중 에러가 발생했습니다."], "tags": ["에러"]}
