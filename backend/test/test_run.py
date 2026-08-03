@@ -1,5 +1,5 @@
-from scraper import scrape_article
-from summarizer import summarize_article
+from backend.app.scraper import scrape_article
+from backend.app.summarizer import summarize_article
 
 test_url = "https://oliveyoung.tech/2025-07-23/redis-tips-for-developer/"
 
