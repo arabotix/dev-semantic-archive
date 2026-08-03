@@ -13,7 +13,7 @@ def scrape_article(url: str) -> dict:
 
     try:
         response = requests.get(url, headers=headers, timeout=10)
-        response.raise_for_status()
+        response.encoding = "utf-8"
 
         soup = BeautifulSoup(response.text, "html.parser")
 

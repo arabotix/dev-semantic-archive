@@ -1,20 +1,17 @@
-import json
 import os
-
+import re
+import json
+import traceback
 import anthropic
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# Anthropic 클라이언트 생성 (ANTHROPIC_API_KEY 환경변수 자동 참조)
 client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-MODEL_NAME = os.getenv("CLAUDE_MODEL_NAME", "claude-3-haiku-20240307")
+MODEL_NAME = os.getenv("CLAUDE_MODEL_NAME", "claude-haiku-4-5-20251001")
 
 
 def summarize_article(title: str, content: str) -> dict:
-    """
-    기사 제목과 본문을 받아 Claude API로 3줄 요약 및 태그를 추출하는 함수
-    """
     if not content or len(content) < 30:
         return {
             "summary": ["본문 내용이 너무 적거나 가져올 수 없습니다."],
@@ -33,7 +30,7 @@ def summarize_article(title: str, content: str) -> dict:
 2. tags: 기술 스택, 핵심 주제 관련 단어로 3~5개의 핵심 태그를 추출할 것. (예: ["Python", "FastAPI", "백엔드"])
 3. 반드시 아래 지정된 JSON 포맷으로만 응답할 것 (다른 부연 설명 금지).
 
-JSON 포맷:
+JSON 포맷 예시:
 {{
     "summary": [
         "첫 번째 요약 문장",
@@ -52,12 +49,29 @@ JSON 포맷:
             messages=[{"role": "user", "content": prompt}],
         )
 
-        # Claude 응답 텍스트 파싱
-        result_text = response.content[0].text.strip()
-        parsed_result = json.loads(result_text)
+        print("\n================ [Claude API Raw Response] ================")
+        print(f"Content Block 갯수: {len(response.content)}")
+        for idx, block in enumerate(response.content):
+            print(f"Block {idx} type: {block.type}")
+            if block.type == "text":
+                print(f"Text: {block.text}")
+        print("===========================================================\n")
 
-        return parsed_result
+        result_text = "".join(
+            block.text for block in response.content if block.type == "text"
+        ).strip()
+
+        if not result_text:
+            raise ValueError("Claude로부터 텍스트 응답을 받지 못했습니다.")
+
+        json_match = re.search(r"\{.*\}", result_text, re.DOTALL)
+        if json_match:
+            clean_json_str = json_match.group(0)
+            return json.loads(clean_json_str)
+        else:
+            return json.loads(result_text)
 
     except Exception as e:
-        print(f"[Claude API 에러] {e}")
+        print("\n================ 상세 에러 ================")
+        traceback.print_exc()
         return {"summary": ["요약 생성 중 에러가 발생했습니다."], "tags": ["에러"]}

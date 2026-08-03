@@ -3,9 +3,11 @@
   "version": "1.0.0",
   "description": "",
   "main": "index.js",
-  "scripts": {
-    "dev": "concurrently \"npm run dev --prefix frontend\" \"cd backend && uvicorn main:app --reload\""
-  },
+"scripts": {
+  "dev:backend": "uvicorn backend.app.main:app --app-dir . --reload",
+  "dev:frontend": "npm run dev --prefix frontend",
+  "dev": "concurrently \"npm run dev:backend\" \"npm run dev:frontend\""
+},
   "repository": {
     "type": "git",
     "url": "git+https://github.com/arabotix/dev-semantic-archive.git"
