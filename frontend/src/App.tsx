@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type SubmitEvent } from 'react';
 import axios from 'axios';
 import './App.css';
 
@@ -21,7 +21,7 @@ function App() {
 
   const isDark = theme === 'dark';
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!url.trim()) return;
 
@@ -34,11 +34,12 @@ function App() {
         url: url.trim(),
       });
       setResult(response.data);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      setError(
-        err.response?.data?.detail || '아티클을 요약하는 중 오류가 발생했습니다. URL을 확인해 주세요.'
-      );
+      const detail = axios.isAxiosError(err)
+        ? (err.response?.data as { detail?: string } | undefined)?.detail
+        : undefined;
+      setError(detail || '아티클을 요약하는 중 오류가 발생했습니다. URL을 확인해 주세요.');
     } finally {
       setLoading(false);
     }

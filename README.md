@@ -1,57 +1,113 @@
-# 프로젝트명
+# Dev Semantic Archive
 
-## 프로젝트 소개
-**시맨틱캐싱을 기반으로**
-개발 아티클 URL을 넣으면 AI가 핵심 요약·태그를 뽑아 저장해주고, 쌓인 지식을 자연어로 질문해서 찾아낼 수 있는 '나만의 AI 지식 창고'
-~~내 티스토리 블로그 글을 기반으로 유저와 대화하는 '나만의 AI 아바타 챗봇'~~
-~~영어 기술 문서를 넣으면 개발 용어를 살려서 자연스럽게 번역해주는 '개발자 전용 번역기'~~
-~~특정 데이터 뽑아달라는 자연어를 SQL 쿼리로 바꿔주는 'Smart DB Explorer'~~
+개발 아티클 URL을 넣으면 AI가 **핵심 3줄 요약·태그**를 추출하고, 쌓인 지식을 저장·재사용하는 **개인 AI 지식 창고**입니다.
+LLM 호출 비용을 줄이기 위해 **SQLite(영구 저장) + Redis(시맨틱 캐시)** 구조를 목표로 합니다.
+
+## 아키텍처 방향
+
+```
+URL 요청
+  → Redis 시맨틱 캐시 (유사 요청 HIT?)
+       ├─ HIT  → 캐시된 요약 즉시 반환
+       └─ MISS → 크롤링 → Claude 요약
+                    → SQLite 저장 (Source of Truth)
+                    → Redis 캐시 적재
+```
+
+| 계층 | 역할 |
+|------|------|
+| **SQLite** | 아티클·요약·태그·임베딩 영구 저장 |
+| **Redis** | 임베딩 유사도 기반 시맨틱 캐시 (중복 LLM 호출 방지) |
+| **Claude API** | 요약·태그 생성 |
 
 ## Tech Stack
-- **Frontend:** React, TypeScript, Vite, Tailwind CSS
-- **Backend:** FastAPI, Python 3.12
-- **Infrastructure:** Docker, Redis
 
-## 핵심 기능 및 기술적 도전
-1. **실시간 스트리밍 UI:** Server-Sent Events(SSE)를 활용해 LLM의 응답 속도를 개선하고 사용자 체감 지연 시간을 단축
-2. **시맨틱 캐싱:** Redis를 도입하여 중복 질문에 대한 API 비용을 최적화
-3. **보안 관리:** `.env`를 통한 API Key 관리 및 환경 격리를 적용
-4. **벡터 임베딩(Vector Embedding) 기반 유사도 측정**: Cosine Similarity를 이용해 질문 간의 유사도를 측정하는 백엔드 로직 구현.
+- **Frontend:** React, TypeScript, Vite
+- **Backend:** FastAPI, Python 3.12
+- **LLM:** Anthropic Claude
+- **DB:** SQLite (영구 저장)
+- **Cache:** Redis (시맨틱 캐싱, 예정)
+- **기타:** BeautifulSoup (크롤링), python-dotenv
+
+## 핵심 기능
+
+### 현재
+1. 아티클 URL 크롤링 (제목·본문 추출)
+2. Claude 기반 3줄 요약 + 기술 태그 생성
+3. React UI에서 URL 입력 → 요약 결과 확인
+4. `.env` 기반 API Key 관리
+
+### 예정
+1. **SQLite 연동** — 요약 결과 영구 저장 및 이력 조회
+2. **벡터 임베딩** — 아티클/질의 유사도 측정 (Cosine Similarity)
+3. **Redis 시맨틱 캐싱** — 유사 요청 HIT 시 LLM 재호출 생략, 비용·지연 감소
+4. **고민** 자연어로 저장된 지식 검색
 
 ## 실행 방법 (Local)
-1. 프로젝트 클론
-   ```bash
-   git clone [레포지토리 주소]
-## 백엔드 실행
-cd backend
-pip install -r requirements.txt
-uvicorn main:app --reload
-## 프론트엔드 실행
-cd frontend
+
+### 사전 준비
+```bash
+git clone https://github.com/arabotix/dev-semantic-archive.git
+cd dev-semantic-archive
+```
+
+루트에 `.env` 파일 생성:
+```env
+ANTHROPIC_API_KEY=api_key
+```
+
+### 의존성 설치
+```bash
+# 루트 (frontend/backend 동시 실행용)
 npm install
-npm run dev
 
-## 폴더 구조 
-my-llm-app/ (루트)
- ├── backend/ (파이썬 폴더)
- │    ├── .venv/ (가상환경)
- │    ├── requirements.txt (라이브러리 목록)
- │    └── ...
- └── frontend/ (리액트 폴더)
-      ├── src/
-      ├── package.json
-      └── ...  
-
-## 프로젝트 생성
-mkdir my-llm-app
-cd my-llm-app
-mkdir backend
+# Backend
 cd backend
 py -3.12 -m venv .venv
-.venv\Scripts\activate # Windows(cmd)
-pip install fastapi uvicorn openai python-dotenv
-pip freeze > requirements.txt
+# Windows
+.venv\Scripts\activate
+pip install -r requirements.txt
 cd ..
-npm create vite@latest frontend -- --template react-ts
+
+# Frontend
 cd frontend
 npm install
+cd ..
+```
+
+### 실행
+```bash
+# 백엔드 + 프론트 동시 실행
+npm run dev
+
+# 개별 실행
+npm run dev:backend   # http://127.0.0.1:8000
+npm run dev:frontend  # http://localhost:5173
+```
+
+## 폴더 구조
+
+```
+llm-app/
+├── backend/
+│   ├── app/
+│   │   ├── main.py          # FastAPI 엔드포인트
+│   │   ├── scraper.py       # URL 크롤링
+│   │   └── summarizer.py    # Claude 요약·태그
+│   ├── test/
+│   └── requirements.txt
+├── frontend/
+│   ├── src/
+│   │   ├── App.tsx
+│   │   └── ...
+│   └── package.json
+├── .env                     # 로컬 전용 (git 제외)
+├── .gitignore
+├── package.json             # concurrently로 동시 실행
+└── README.md
+```
+
+## 보안
+
+- API Key는 `.env`에만 두고 Git에 커밋하지 않습니다.
+- `.gitignore`에서 `.env`, `.venv/`, `node_modules/`, `*.db` 등을 제외합니다.
