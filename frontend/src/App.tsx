@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type SubmitEvent } from 'react';
+import { startTransition, useEffect, useState, type SubmitEvent } from 'react';
 import axios from 'axios';
 import './App.css';
 
@@ -36,6 +36,14 @@ function formatKst(iso: string | null | undefined): string {
   });
 }
 
+async function fetchArticles(signal?: AbortSignal): Promise<ArticleItem[]> {
+  const response = await axios.get<ArticleItem[]>(`${API_BASE}/api/articles`, {
+    params: { limit: 20 },
+    signal,
+  });
+  return response.data;
+}
+
 function App() {
   const [url, setUrl] = useState('');
   const [loading, setLoading] = useState(false);
@@ -51,22 +59,43 @@ function App() {
 
   const isDark = theme === 'dark';
 
-  const loadArticles = useCallback(async () => {
+  const refreshArticles = async () => {
     try {
-      const response = await axios.get<ArticleItem[]>(`${API_BASE}/api/articles`, {
-        params: { limit: 20 },
+      const data = await fetchArticles();
+      startTransition(() => {
+        setArticles(data);
+        setHistoryError(null);
       });
-      setArticles(response.data);
-      setHistoryError(null);
     } catch (err) {
       console.error(err);
-      setHistoryError('저장된 요약을 불러오지 못했습니다.');
+      startTransition(() => {
+        setHistoryError('저장된 요약을 불러오지 못했습니다.');
+      });
     }
-  }, []);
+  };
 
   useEffect(() => {
-    void loadArticles();
-  }, [loadArticles]);
+    const controller = new AbortController();
+
+    fetchArticles(controller.signal)
+      .then((data) => {
+        startTransition(() => {
+          setArticles(data);
+          setHistoryError(null);
+        });
+      })
+      .catch((err: unknown) => {
+        if (axios.isCancel(err) || (axios.isAxiosError(err) && err.code === 'ERR_CANCELED')) {
+          return;
+        }
+        console.error(err);
+        startTransition(() => {
+          setHistoryError('저장된 요약을 불러오지 못했습니다.');
+        });
+      });
+
+    return () => controller.abort();
+  }, []);
 
   const summarizeUrl = async (targetUrl: string, force = false) => {
     const trimmed = targetUrl.trim();
@@ -83,7 +112,7 @@ function App() {
       });
       setResult(response.data);
       setUrl(trimmed);
-      await loadArticles();
+      await refreshArticles();
     } catch (err: unknown) {
       console.error(err);
       const detail = axios.isAxiosError(err)
