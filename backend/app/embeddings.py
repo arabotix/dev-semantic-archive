@@ -1,0 +1,43 @@
+from __future__ import annotations
+
+from typing import Any
+
+MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+
+_model: Any | None = None
+
+
+def get_embedding_model_name() -> str:
+    return MODEL_NAME
+
+
+def get_model() -> Any:
+    global _model
+    if _model is None:
+        # Lazy import: torch/sentence-transformers are heavy and slow startup.
+        from sentence_transformers import SentenceTransformer
+
+        _model = SentenceTransformer(MODEL_NAME)
+    return _model
+
+
+def build_embedding_text(title: str, summary: list[str], tags: list[str]) -> str:
+    parts = [title.strip(), *[line.strip() for line in summary if line.strip()]]
+    if tags:
+        parts.append(" ".join(tag.strip() for tag in tags if tag.strip()))
+    return "\n".join(parts)
+
+
+def embed_text(text: str) -> list[float]:
+    vector = get_model().encode(text, normalize_embeddings=True)
+    return vector.tolist()
+
+
+def embed_article(title: str, summary: list[str], tags: list[str]) -> list[float]:
+    return embed_text(build_embedding_text(title, summary, tags))
+
+
+def cosine_similarity(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    return float(sum(x * y for x, y in zip(a, b)))

@@ -1,8 +1,24 @@
-from pydantic import BaseModel
-from fastapi import FastAPI, HTTPException, Query
+from threading import Thread
+
+from pydantic import BaseModel, Field
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.app.db import get_article_by_url, init_db, list_articles, save_article
+from backend.app.db import (
+    get_article_by_url,
+    init_db,
+    list_articles,
+    list_articles_for_embedding,
+    list_articles_with_embeddings,
+    save_article,
+    update_article_embedding,
+)
+from backend.app.embeddings import (
+    cosine_similarity,
+    embed_article,
+    embed_text,
+    get_embedding_model_name,
+)
 from backend.app.scraper import scrape_article
 from backend.app.summarizer import summarize_article
 
@@ -40,9 +56,43 @@ class ArticleItem(BaseModel):
     created_at: str
 
 
+class SearchResultItem(ArticleItem):
+    score: float = Field(description="cosine similarity (0~1)")
+
+
+def backfill_embeddings() -> int:
+    model_name = get_embedding_model_name()
+    pending = list_articles_for_embedding(current_model=model_name, missing_only=True)
+    for article in pending:
+        vector = embed_article(article["title"], article["summary"], article["tags"])
+        update_article_embedding(article["id"], vector, model_name)
+    return len(pending)
+
+
+def embed_saved_article(
+    article_id: int, title: str, summary: list[str], tags: list[str]
+) -> None:
+    try:
+        model_name = get_embedding_model_name()
+        vector = embed_article(title, summary, tags)
+        update_article_embedding(article_id, vector, model_name)
+    except Exception as exc:
+        print(f"[embed] failed for article {article_id}: {exc}")
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
+
+    def _warm_embeddings() -> None:
+        try:
+            count = backfill_embeddings()
+            print(f"[startup] embedding backfill done: {count} article(s)")
+        except Exception as exc:
+            print(f"[startup] embedding backfill skipped: {exc}")
+
+    # Don't block API startup on model download / encode.
+    Thread(target=_warm_embeddings, daemon=True).start()
 
 
 @app.get("/")
@@ -55,8 +105,51 @@ def get_articles(limit: int = Query(default=20, ge=1, le=100)):
     return list_articles(limit=limit)
 
 
+@app.get("/api/search", response_model=list[SearchResultItem])
+def search_articles(
+    q: str = Query(..., min_length=1, description="자연어 검색어"),
+    limit: int = Query(default=5, ge=1, le=20),
+    min_score: float = Query(default=0.25, ge=0.0, le=1.0),
+):
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="검색어가 비어 있습니다.")
+
+    try:
+        model_name = get_embedding_model_name()
+        query_vec = embed_text(query)
+        candidates = list_articles_with_embeddings(model_name)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"임베딩 검색 중 오류 발생: {exc}"
+        ) from exc
+
+    scored: list[SearchResultItem] = []
+    for article in candidates:
+        embedding = article.get("embedding")
+        if not embedding:
+            continue
+        score = cosine_similarity(query_vec, embedding)
+        if score < min_score:
+            continue
+        scored.append(
+            SearchResultItem(
+                id=article["id"],
+                url=article["url"],
+                title=article["title"],
+                summary=article["summary"],
+                tags=article["tags"],
+                created_at=article["created_at"],
+                score=round(score, 4),
+            )
+        )
+
+    scored.sort(key=lambda item: item.score, reverse=True)
+    return scored[:limit]
+
+
 @app.post("/api/summarize", response_model=SummarizeResponse)
-def summarize(request: SummarizeRequest):
+def summarize(request: SummarizeRequest, background_tasks: BackgroundTasks):
     url = request.url.strip()
     if not url:
         raise HTTPException(status_code=400, detail="URL이 비어 있습니다.")
@@ -85,11 +178,21 @@ def summarize(request: SummarizeRequest):
         summary = result.get("summary", [])
         tags = result.get("tags", [])
 
+        # Return summary first; embed in background so UX isn't blocked.
         saved = save_article(
             url=url,
             title=scraped_data["title"],
             summary=summary,
             tags=tags,
+            embedding=None,
+            embedding_model=None,
+        )
+        background_tasks.add_task(
+            embed_saved_article,
+            saved["id"],
+            saved["title"],
+            saved["summary"],
+            saved["tags"],
         )
 
         return SummarizeResponse(

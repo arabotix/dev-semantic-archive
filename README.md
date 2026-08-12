@@ -18,7 +18,8 @@ URL 요청
 | 계층 | 역할 |
 |------|------|
 | **SQLite** | 아티클·요약·태그·임베딩 영구 저장 |
-| **Redis** | 임베딩 유사도 기반 시맨틱 캐시 (중복 LLM 호출 방지) |
+| **로컬 임베딩** | `paraphrase-multilingual-MiniLM-L12-v2` + cosine 검색 |
+| **Redis** | 임베딩 유사도 기반 시맨틱 캐시 (예정) |
 | **Claude API** | 요약·태그 생성 |
 
 ## Tech Stack
@@ -27,6 +28,7 @@ URL 요청
 - **Backend:** FastAPI, Python 3.12
 - **LLM:** Anthropic Claude
 - **DB:** SQLite (영구 저장)
+- **Embedding:** sentence-transformers (`paraphrase-multilingual-MiniLM-L12-v2`)
 - **Cache:** Redis (시맨틱 캐싱, 예정)
 - **기타:** BeautifulSoup (크롤링), python-dotenv
 
@@ -38,11 +40,11 @@ URL 요청
 3. React UI에서 URL 입력 → 요약 결과 확인
 4. `.env` 기반 API Key 관리
 5. **SQLite 연동** — 동일 URL 재요청 시 DB 재사용, 이력 조회 (`GET /api/articles`)
+6. **벡터 임베딩** — `paraphrase-multilingual-MiniLM-L12-v2`로 요약 임베딩 저장, 자연어 검색 (`GET /api/search`)
 
 ### 예정
-1. **벡터 임베딩** — 아티클/질의 유사도 측정 (Cosine Similarity)
-2. **Redis 시맨틱 캐싱** — 유사 요청 HIT 시 LLM 재호출 생략, 비용·지연 감소
-3. **고민** 자연어로 저장된 지식 검색
+1. **Redis 시맨틱 캐싱** — 유사 요청 HIT 시 LLM 재호출 생략, 비용·지연 감소
+2. **고민** 검색 UX·임계값·모델 교체 재평가
 
 ## 실행 방법 (Local)
 
@@ -94,6 +96,7 @@ llm-app/
 │   ├── app/
 │   │   ├── main.py          # FastAPI 엔드포인트
 │   │   ├── db.py            # SQLite 저장/조회
+│   │   ├── embeddings.py    # 로컬 sentence-transformers 임베딩
 │   │   ├── scraper.py       # URL 크롤링
 │   │   └── summarizer.py    # Claude 요약·태그
 │   ├── data/                # archive.db (로컬, git 제외)
