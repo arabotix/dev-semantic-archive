@@ -1,6 +1,7 @@
 # Dev Semantic Archive
 
 개발 아티클 URL을 넣으면 AI가 **핵심 3줄 요약·태그**를 추출하고, 쌓인 지식을 저장·재사용하는 **개인 AI 지식 창고**입니다.
+
 LLM 호출 비용을 줄이기 위해 **SQLite(영구 저장) + Redis(시맨틱 캐시)** 구조를 목표로 합니다.
 
 ## 아키텍처 방향
@@ -36,12 +37,12 @@ URL 요청
 2. Claude 기반 3줄 요약 + 기술 태그 생성
 3. React UI에서 URL 입력 → 요약 결과 확인
 4. `.env` 기반 API Key 관리
+5. **SQLite 연동** — 동일 URL 재요청 시 DB 재사용, 이력 조회 (`GET /api/articles`)
 
 ### 예정
-1. **SQLite 연동** — 요약 결과 영구 저장 및 이력 조회
-2. **벡터 임베딩** — 아티클/질의 유사도 측정 (Cosine Similarity)
-3. **Redis 시맨틱 캐싱** — 유사 요청 HIT 시 LLM 재호출 생략, 비용·지연 감소
-4. **고민** 자연어로 저장된 지식 검색
+1. **벡터 임베딩** — 아티클/질의 유사도 측정 (Cosine Similarity)
+2. **Redis 시맨틱 캐싱** — 유사 요청 HIT 시 LLM 재호출 생략, 비용·지연 감소
+3. **고민** 자연어로 저장된 지식 검색
 
 ## 실행 방법 (Local)
 
@@ -92,8 +93,10 @@ llm-app/
 ├── backend/
 │   ├── app/
 │   │   ├── main.py          # FastAPI 엔드포인트
+│   │   ├── db.py            # SQLite 저장/조회
 │   │   ├── scraper.py       # URL 크롤링
 │   │   └── summarizer.py    # Claude 요약·태그
+│   ├── data/                # archive.db (로컬, git 제외)
 │   ├── test/
 │   └── requirements.txt
 ├── frontend/
