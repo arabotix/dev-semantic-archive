@@ -1,11 +1,39 @@
-import { useState, type SubmitEvent } from 'react';
+import { useCallback, useEffect, useState, type SubmitEvent } from 'react';
 import axios from 'axios';
 import './App.css';
 
+const API_BASE = 'http://127.0.0.1:8000';
+
 interface SummarizeResponse {
+  id: number | null;
   title: string;
   summary: string[];
   tags: string[];
+  cached: boolean;
+  created_at: string | null;
+}
+
+interface ArticleItem {
+  id: number;
+  url: string;
+  title: string;
+  summary: string[];
+  tags: string[];
+  created_at: string;
+}
+
+function formatKst(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString('ko-KR', {
+    timeZone: 'Asia/Seoul',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 function App() {
@@ -14,6 +42,8 @@ function App() {
   const [result, setResult] = useState<SummarizeResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [articles, setArticles] = useState<ArticleItem[]>([]);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
   const toggleTheme = () => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
@@ -21,19 +51,39 @@ function App() {
 
   const isDark = theme === 'dark';
 
-  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (!url.trim()) return;
+  const loadArticles = useCallback(async () => {
+    try {
+      const response = await axios.get<ArticleItem[]>(`${API_BASE}/api/articles`, {
+        params: { limit: 20 },
+      });
+      setArticles(response.data);
+      setHistoryError(null);
+    } catch (err) {
+      console.error(err);
+      setHistoryError('저장된 요약을 불러오지 못했습니다.');
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadArticles();
+  }, [loadArticles]);
+
+  const summarizeUrl = async (targetUrl: string, force = false) => {
+    const trimmed = targetUrl.trim();
+    if (!trimmed) return;
 
     setLoading(true);
     setError(null);
     setResult(null);
 
     try {
-      const response = await axios.post<SummarizeResponse>('http://127.0.0.1:8000/api/summarize', {
-        url: url.trim(),
+      const response = await axios.post<SummarizeResponse>(`${API_BASE}/api/summarize`, {
+        url: trimmed,
+        force,
       });
       setResult(response.data);
+      setUrl(trimmed);
+      await loadArticles();
     } catch (err: unknown) {
       console.error(err);
       const detail = axios.isAxiosError(err)
@@ -43,6 +93,29 @@ function App() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    await summarizeUrl(url, false);
+  };
+
+  const handleForceRefresh = async () => {
+    if (!url.trim()) return;
+    await summarizeUrl(url, true);
+  };
+
+  const handleSelectArticle = (article: ArticleItem) => {
+    setUrl(article.url);
+    setError(null);
+    setResult({
+      id: article.id,
+      title: article.title,
+      summary: article.summary,
+      tags: article.tags,
+      cached: true,
+      created_at: article.created_at,
+    });
   };
 
   return (
@@ -101,7 +174,20 @@ function App() {
         {result && (
           <div className="result-card">
             <div className="result-card__header">
-              <span className="result-card__category">SUMMARY RESULT</span>
+              <div className="result-card__meta">
+                <span className="result-card__category">SUMMARY RESULT</span>
+                <div className="result-card__meta-right">
+                  {result.cached ? (
+                    <span className="status-pill status-pill--cached">DB 캐시</span>
+                  ) : (
+                    <span className="status-pill status-pill--fresh">새로 요약</span>
+                  )}
+                  {result.created_at && (
+                    <span className="result-card__time">{formatKst(result.created_at)}</span>
+                  )}
+                </div>
+              </div>
+
               <h2 className="result-card__title">{result.title}</h2>
 
               <div className="tag-list">
@@ -126,8 +212,54 @@ function App() {
                 ))}
               </div>
             </div>
+
+            <div className="result-card__actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={loading || !url.trim()}
+                onClick={() => void handleForceRefresh()}
+              >
+                {loading ? '재요약 중...' : '강제 재요약'}
+              </button>
+            </div>
           </div>
         )}
+
+        <section className="history">
+          <div className="history__header">
+            <h3 className="history__title">저장된 요약</h3>
+            <span className="history__count">{articles.length}개</span>
+          </div>
+
+          {historyError && <p className="history__error">{historyError}</p>}
+
+          {!historyError && articles.length === 0 && (
+            <p className="history__empty">아직 저장된 요약이 없습니다. URL을 요약하면 여기에 쌓입니다.</p>
+          )}
+
+          <ul className="history__list">
+            {articles.map((article) => (
+              <li key={article.id}>
+                <button
+                  type="button"
+                  className={`history__item${result?.id === article.id ? ' history__item--active' : ''}`}
+                  onClick={() => handleSelectArticle(article)}
+                >
+                  <span className="history__item-title">{article.title}</span>
+                  <span className="history__item-meta">
+                    <span className="history__item-time">{formatKst(article.created_at)}</span>
+                    {article.tags.slice(0, 3).map((tag) => (
+                      <span key={tag} className="history__item-tag">
+                        #{tag}
+                      </span>
+                    ))}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
       </div>
     </div>
   );
