@@ -4,6 +4,10 @@
 
 LLM 호출 비용을 줄이기 위해 **SQLite(영구 저장) + Redis(시맨틱 캐시)** 구조를 목표로 합니다.
 
+## Demo
+
+![Demo](docs/demo.gif)
+
 ## 아키텍처 방향
 
 ```
@@ -107,6 +111,8 @@ llm-app/
 │   │   ├── App.tsx
 │   │   └── ...
 │   └── package.json
+├── docs/
+│   └── demo.gif             # README 데모
 ├── .env                     # 로컬 전용 (git 제외)
 ├── .gitignore
 ├── package.json             # concurrently로 동시 실행
