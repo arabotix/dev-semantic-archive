@@ -6,7 +6,7 @@ LLM 호출 비용을 줄이기 위해 **SQLite(영구 저장) + Redis(시맨틱 
 
 ## Demo
 
-![Demo](docs/demo.gif)
+<img src="docs/demo.gif" alt="Demo" width="100%" />
 
 ## 아키텍처 방향
 
