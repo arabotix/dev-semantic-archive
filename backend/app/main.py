@@ -19,6 +19,7 @@ from backend.app.embeddings import (
     embed_text,
     get_embedding_model_name,
 )
+from backend.app.rag import answer_question
 from backend.app.scraper import scrape_article
 from backend.app.summarizer import summarize_article
 
@@ -60,6 +61,51 @@ class SearchResultItem(ArticleItem):
     score: float = Field(description="cosine similarity (0~1)")
 
 
+class AskRequest(BaseModel):
+    question: str
+    limit: int = Field(default=3, ge=1, le=10)
+    min_score: float = Field(default=0.25, ge=0.0, le=1.0)
+
+
+class AskResponse(BaseModel):
+    answer: str
+    sources: list[SearchResultItem]
+
+
+def retrieve_articles(
+    query: str,
+    *,
+    limit: int = 5,
+    min_score: float = 0.25,
+) -> list[SearchResultItem]:
+    model_name = get_embedding_model_name()
+    query_vec = embed_text(query)
+    candidates = list_articles_with_embeddings(model_name)
+
+    scored: list[SearchResultItem] = []
+    for article in candidates:
+        embedding = article.get("embedding")
+        if not embedding:
+            continue
+        score = cosine_similarity(query_vec, embedding)
+        if score < min_score:
+            continue
+        scored.append(
+            SearchResultItem(
+                id=article["id"],
+                url=article["url"],
+                title=article["title"],
+                summary=article["summary"],
+                tags=article["tags"],
+                created_at=article["created_at"],
+                score=round(score, 4),
+            )
+        )
+
+    scored.sort(key=lambda item: item.score, reverse=True)
+    return scored[:limit]
+
+
 def backfill_embeddings() -> int:
     model_name = get_embedding_model_name()
     pending = list_articles_for_embedding(current_model=model_name, missing_only=True)
@@ -91,7 +137,6 @@ def on_startup() -> None:
         except Exception as exc:
             print(f"[startup] embedding backfill skipped: {exc}")
 
-    # Don't block API startup on model download / encode.
     Thread(target=_warm_embeddings, daemon=True).start()
 
 
@@ -116,36 +161,36 @@ def search_articles(
         raise HTTPException(status_code=400, detail="검색어가 비어 있습니다.")
 
     try:
-        model_name = get_embedding_model_name()
-        query_vec = embed_text(query)
-        candidates = list_articles_with_embeddings(model_name)
+        return retrieve_articles(query, limit=limit, min_score=min_score)
     except Exception as exc:
         raise HTTPException(
             status_code=500, detail=f"임베딩 검색 중 오류 발생: {exc}"
         ) from exc
 
-    scored: list[SearchResultItem] = []
-    for article in candidates:
-        embedding = article.get("embedding")
-        if not embedding:
-            continue
-        score = cosine_similarity(query_vec, embedding)
-        if score < min_score:
-            continue
-        scored.append(
-            SearchResultItem(
-                id=article["id"],
-                url=article["url"],
-                title=article["title"],
-                summary=article["summary"],
-                tags=article["tags"],
-                created_at=article["created_at"],
-                score=round(score, 4),
-            )
-        )
 
-    scored.sort(key=lambda item: item.score, reverse=True)
-    return scored[:limit]
+@app.post("/api/ask", response_model=AskResponse)
+def ask_knowledge(request: AskRequest):
+    question = request.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="질문이 비어 있습니다.")
+
+    try:
+        sources = retrieve_articles(
+            question,
+            limit=request.limit,
+            min_score=request.min_score,
+        )
+        answer = answer_question(
+            question,
+            [source.model_dump() for source in sources],
+        )
+        return AskResponse(answer=answer, sources=sources)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"RAG 답변 중 오류 발생: {exc}"
+        ) from exc
 
 
 @app.post("/api/summarize", response_model=SummarizeResponse)
@@ -178,7 +223,6 @@ def summarize(request: SummarizeRequest, background_tasks: BackgroundTasks):
         summary = result.get("summary", [])
         tags = result.get("tags", [])
 
-        # Return summary first; embed in background so UX isn't blocked.
         saved = save_article(
             url=url,
             title=scraped_data["title"],

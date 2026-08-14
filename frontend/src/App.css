@@ -625,6 +625,24 @@
   transform: none;
 }
 
+.rag-section {
+  margin-top: 1.75rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--border);
+}
+
+.rag-card {
+  margin-top: 0.85rem;
+}
+
+.rag-answer {
+  margin: 0.75rem 0 0;
+  color: var(--summary-text);
+  line-height: 1.7;
+  white-space: pre-wrap;
+  font-size: 1rem;
+}
+
 @media (max-width: 900px) {
   .topbar {
     flex-direction: column;

@@ -2,29 +2,35 @@
 
 개발 아티클 URL을 넣으면 AI가 **핵심 3줄 요약·태그**를 추출하고, 쌓인 지식을 저장·재사용하는 **개인 AI 지식 창고**입니다.
 
-LLM 호출 비용을 줄이기 위해 **SQLite(영구 저장) + Redis(시맨틱 캐시)** 구조를 목표로 합니다.
+현재는 **SQLite 영구 저장 + 로컬 임베딩 검색 + RAG 질의응답**까지 동작하며, 이후 **Redis 시맨틱 캐시**를 점진적으로 확장할 예정입니다.
 
 ## Demo
 
 <img src="docs/demo.gif" alt="Demo" width="100%" />
 
-## 아키텍처 방향
+## 현재 아키텍처
 
 ```
 URL 요청
-  → Redis 시맨틱 캐시 (유사 요청 HIT?)
-       ├─ HIT  → 캐시된 요약 즉시 반환
+  → SQLite URL 캐시 HIT?
+       ├─ HIT  → 저장된 요약 즉시 반환
        └─ MISS → 크롤링 → Claude 요약
-                    → SQLite 저장 (Source of Truth)
-                    → Redis 캐시 적재
+                    → SQLite 저장 (요약·태그·임베딩)
+
+지식 검색 / RAG
+  → 질의 임베딩
+  → 저장된 아티클 벡터와 cosine 유사도 비교
+  → (검색) 상위 결과 반환
+  → (RAG) top-k 요약을 context로 Claude 답변 + 출처
 ```
 
-| 계층 | 역할 |
-|------|------|
-| **SQLite** | 아티클·요약·태그·임베딩 영구 저장 |
-| **로컬 임베딩** | `paraphrase-multilingual-MiniLM-L12-v2` + cosine 검색 |
-| **Redis** | 임베딩 유사도 기반 시맨틱 캐시 (예정) |
-| **Claude API** | 요약·태그 생성 |
+| 계층 | 역할 | 상태 |
+|------|------|------|
+| **SQLite** | 아티클·요약·태그·임베딩 영구 저장, 동일 URL 재사용 | 현재 |
+| **로컬 임베딩** | `paraphrase-multilingual-MiniLM-L12-v2` + cosine 검색 | 현재 |
+| **Claude API** | 요약·태그 생성, RAG 답변 | 현재 |
+| **RAG** | 검색 결과 기반 질의응답 + 출처 | 현재 |
+| **Redis** | 유사 요청 시맨틱 캐시 | 예정 |
 
 ## Tech Stack
 
@@ -41,14 +47,17 @@ URL 요청
 ### 현재
 1. 아티클 URL 크롤링 (제목·본문 추출)
 2. Claude 기반 3줄 요약 + 기술 태그 생성
-3. React UI에서 URL 입력 → 요약 결과 확인
+3. React UI (좌: 지식 검색·이력 / 우: 요약·RAG)
 4. `.env` 기반 API Key 관리
 5. **SQLite 연동** — 동일 URL 재요청 시 DB 재사용, 이력 조회 (`GET /api/articles`)
-6. **벡터 임베딩** — `paraphrase-multilingual-MiniLM-L12-v2`로 요약 임베딩 저장, 자연어 검색 (`GET /api/search`)
+6. **벡터 임베딩 검색** — 요약 임베딩 저장, 자연어 검색 (`GET /api/search`)
+7. **RAG 질의응답** — 관련 요약 retrieval 후 Claude 답변 + 출처 (`POST /api/ask`)
 
 ### 예정
-1. **Redis 시맨틱 캐싱** — 유사 요청 HIT 시 LLM 재호출 생략, 비용·지연 감소
-2. **고민** 검색 UX·임계값·모델 교체 재평가
+1. **Redis 시맨틱 캐싱** — 유사 요청 HIT 시 LLM 재호출 생략
+2. 검색 UX·유사도 임계값·임베딩 모델 재평가
+3. (선택) RAG 답변 스트리밍
+4. (선택) `rag_pipeline` 단계 분리 리팩터링
 
 ## 실행 방법 (Local)
 
@@ -92,6 +101,8 @@ npm run dev:backend   # http://127.0.0.1:8000
 npm run dev:frontend  # http://localhost:5173
 ```
 
+> 참고: 로컬에서 `8000` 포트가 다른 프로세스에 점유되어 있으면 백엔드가 뜨지 않을 수 있습니다. 해당 포트를 비운 뒤 실행하세요.
+
 ## 폴더 구조
 
 ```
@@ -101,6 +112,7 @@ llm-app/
 │   │   ├── main.py          # FastAPI 엔드포인트
 │   │   ├── db.py            # SQLite 저장/조회
 │   │   ├── embeddings.py    # 로컬 sentence-transformers 임베딩
+│   │   ├── rag.py           # RAG 질의응답
 │   │   ├── scraper.py       # URL 크롤링
 │   │   └── summarizer.py    # Claude 요약·태그
 │   ├── data/                # archive.db (로컬, git 제외)

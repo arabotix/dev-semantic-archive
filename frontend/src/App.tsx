@@ -2,7 +2,7 @@ import { startTransition, useEffect, useState, type SubmitEvent } from 'react';
 import axios from 'axios';
 import './App.css';
 
-const API_BASE = 'http://127.0.0.1:8001';
+const API_BASE = 'http://127.0.0.1:8000';
 
 const SUMMARIZE_STEPS = [
   '페이지 본문을 읽는 중…',
@@ -42,6 +42,11 @@ interface SearchResultItem extends ArticleItem {
   score: number;
 }
 
+interface AskResponse {
+  answer: string;
+  sources: SearchResultItem[];
+}
+
 function formatKst(iso: string | null | undefined): string {
   if (!iso) return '';
   const date = new Date(iso);
@@ -78,6 +83,10 @@ function App() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchResults, setSearchResults] = useState<SearchResultItem[] | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
+  const [askQuestion, setAskQuestion] = useState('');
+  const [askLoading, setAskLoading] = useState(false);
+  const [askError, setAskError] = useState<string | null>(null);
+  const [askResult, setAskResult] = useState<AskResponse | null>(null);
 
   const toggleTheme = () => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
@@ -227,6 +236,32 @@ function App() {
       setSearchError(detail || '검색 중 오류가 발생했습니다.');
     } finally {
       setSearchLoading(false);
+    }
+  };
+
+  const handleAsk = async (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const question = askQuestion.trim();
+    if (!question) return;
+
+    setAskLoading(true);
+    setAskError(null);
+
+    try {
+      const response = await axios.post<AskResponse>(`${API_BASE}/api/ask`, {
+        question,
+        limit: 3,
+      });
+      setAskResult(response.data);
+    } catch (err: unknown) {
+      console.error(err);
+      const detail = axios.isAxiosError(err)
+        ? (err.response?.data as { detail?: string } | undefined)?.detail
+        : undefined;
+      setAskResult(null);
+      setAskError(detail || '질문 답변 중 오류가 발생했습니다.');
+    } finally {
+      setAskLoading(false);
     }
   };
 
@@ -507,6 +542,81 @@ function App() {
               </div>
             </div>
           )}
+
+          <section className="section rag-section">
+            <div className="section__head">
+              <h2 className="section__title">지식에게 물어보기</h2>
+              <span className="section__meta">RAG</span>
+            </div>
+
+            <form onSubmit={handleAsk} className="search-form">
+              <div className="input-row">
+                <input
+                  type="text"
+                  placeholder="예: Redis TTL은 왜 중요한가요?"
+                  value={askQuestion}
+                  onChange={(e) => setAskQuestion(e.target.value)}
+                  required
+                  className="input-row__field"
+                />
+                <button type="submit" disabled={askLoading} className="input-row__submit">
+                  {askLoading ? '답변 중...' : '질문하기'}
+                </button>
+              </div>
+            </form>
+
+            {askError && <p className="hint hint--error">{askError}</p>}
+
+            {askLoading && (
+              <div className="loading-panel" aria-live="polite" aria-busy="true">
+                <div className="loading-panel__spinner" />
+                <div className="loading-panel__body">
+                  <strong className="loading-panel__title">RAG 진행 중</strong>
+                  <p className="loading-panel__step">관련 지식을 검색하고 답변을 생성하는 중…</p>
+                </div>
+              </div>
+            )}
+
+            {askResult && !askLoading && (
+              <div className="result-card rag-card">
+                <div className="result-card__meta">
+                  <span className="result-card__category">RAG ANSWER</span>
+                  <span className="status-pill status-pill--fresh">
+                    출처 {askResult.sources.length}개
+                  </span>
+                </div>
+                <p className="rag-answer">{askResult.answer}</p>
+
+                {askResult.sources.length > 0 && (
+                  <>
+                    <div className="result-card__divider" />
+                    <h3 className="summary__heading">참고한 지식</h3>
+                    <ul className="entry-list">
+                      {askResult.sources.map((source, idx) => (
+                        <li key={`ask-source-${source.id}`}>
+                          <button
+                            type="button"
+                            className="entry"
+                            onClick={() => handleSelectArticle(source)}
+                          >
+                            <span className="entry__title">
+                              [{idx + 1}] {source.title}
+                            </span>
+                            <span className="entry__meta">
+                              <span className="status-pill">
+                                유사도 {(source.score * 100).toFixed(1)}%
+                              </span>
+                              <span className="entry__time">{formatKst(source.created_at)}</span>
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </div>
+            )}
+          </section>
         </main>
       </div>
     </div>
