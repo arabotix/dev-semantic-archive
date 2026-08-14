@@ -256,20 +256,108 @@ function App() {
 
     setAskLoading(true);
     setAskError(null);
+    setAskResult(null);
 
     try {
-      const response = await axios.post<AskResponse>(`${API_BASE}/api/ask`, {
-        question,
-        limit: 3,
+      const response = await fetch(`${API_BASE}/api/ask/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question, limit: 3 }),
       });
-      setAskResult(response.data);
+
+      if (!response.ok) {
+        let detail = '질문 답변 중 오류가 발생했습니다.';
+        try {
+          const payload = (await response.json()) as { detail?: string };
+          if (payload.detail) detail = payload.detail;
+        } catch {
+          // ignore JSON parse errors for non-JSON error bodies
+        }
+        throw new Error(detail);
+      }
+
+      if (!response.body) {
+        throw new Error('스트리밍 응답을 받지 못했습니다.');
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let answer = '';
+      let sawDone = false;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() ?? '';
+
+        for (const part of parts) {
+          const dataLine = part
+            .split('\n')
+            .map((line) => line.trimEnd())
+            .find((line) => line.startsWith('data:'));
+          if (!dataLine) continue;
+
+          const raw = dataLine.slice(5).trim();
+          if (!raw || raw === '[DONE]') continue;
+
+          let event: {
+            type: string;
+            text?: string;
+            detail?: string;
+            sources?: SearchResultItem[];
+            cached?: boolean;
+            cache_source?: string | null;
+            cache_score?: number | null;
+          };
+          try {
+            event = JSON.parse(raw);
+          } catch {
+            continue;
+          }
+
+          if (event.type === 'meta') {
+            setAskResult((prev) => ({
+              answer: prev?.answer ?? '',
+              sources: event.sources ?? [],
+              cached: Boolean(event.cached),
+              cache_source: event.cache_source ?? null,
+              cache_score: event.cache_score ?? null,
+            }));
+          } else if (event.type === 'token' && event.text) {
+            answer += event.text;
+            const nextAnswer = answer;
+            setAskResult((prev) =>
+              prev
+                ? { ...prev, answer: nextAnswer }
+                : {
+                    answer: nextAnswer,
+                    sources: [],
+                    cached: false,
+                    cache_source: null,
+                    cache_score: null,
+                  },
+            );
+          } else if (event.type === 'error') {
+            throw new Error(event.detail || '질문 답변 중 오류가 발생했습니다.');
+          } else if (event.type === 'done') {
+            sawDone = true;
+          }
+        }
+      }
+
+      if (!sawDone && !answer.trim()) {
+        throw new Error('답변을 받지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      }
     } catch (err: unknown) {
       console.error(err);
-      const detail = axios.isAxiosError(err)
-        ? (err.response?.data as { detail?: string } | undefined)?.detail
-        : undefined;
+      const detail =
+        err instanceof Error ? err.message : '질문 답변 중 오류가 발생했습니다.';
       setAskResult(null);
-      setAskError(detail || '질문 답변 중 오류가 발생했습니다.');
+      setAskError(detail);
     } finally {
       setAskLoading(false);
     }
@@ -579,7 +667,7 @@ function App() {
 
             {askError && <p className="hint hint--error">{askError}</p>}
 
-            {askLoading && (
+            {askLoading && !askResult && (
               <div className="loading-panel" aria-live="polite" aria-busy="true">
                 <div className="loading-panel__spinner" />
                 <div className="loading-panel__body">
@@ -589,12 +677,14 @@ function App() {
               </div>
             )}
 
-            {askResult && !askLoading && (
+            {askResult && (
               <div className="result-card rag-card">
                 <div className="result-card__meta">
                   <span className="result-card__category">RAG ANSWER</span>
                   <div className="result-card__meta-right">
-                    {askResult.cached ? (
+                    {askLoading ? (
+                      <span className="status-pill status-pill--fresh">스트리밍 중</span>
+                    ) : askResult.cached ? (
                       <span className="status-pill status-pill--cached">
                         {cacheLabel(askResult.cache_source)}
                         {askResult.cache_score != null
@@ -608,7 +698,12 @@ function App() {
                     )}
                   </div>
                 </div>
-                <p className="rag-answer">{askResult.answer}</p>
+                <p
+                  className={`rag-answer${askLoading ? ' rag-answer--streaming' : ''}`}
+                  aria-live="polite"
+                >
+                  {askResult.answer || (askLoading ? '답변 생성 중…' : '')}
+                </p>
 
                 {askResult.sources.length > 0 && (
                   <>

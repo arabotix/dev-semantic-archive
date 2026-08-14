@@ -1,8 +1,11 @@
+import json
+from collections.abc import Iterator
 from threading import Thread
 
 from pydantic import BaseModel, Field
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 
 from backend.app.db import (
     get_article_by_url,
@@ -20,7 +23,7 @@ from backend.app.embeddings import (
     embed_text,
     get_embedding_model_name,
 )
-from backend.app.rag import answer_question
+from backend.app.rag import answer_question, iter_answer_tokens
 from backend.app.scraper import scrape_article
 from backend.app.semantic_cache import (
     cache_ask_result,
@@ -214,6 +217,10 @@ def search_articles(
         ) from exc
 
 
+def _sse(payload: dict) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
 @app.post("/api/ask", response_model=AskResponse)
 def ask_knowledge(request: AskRequest):
     question = request.question.strip()
@@ -257,6 +264,75 @@ def ask_knowledge(request: AskRequest):
         raise HTTPException(
             status_code=500, detail=f"RAG 답변 중 오류 발생: {exc}"
         ) from exc
+
+
+@app.post("/api/ask/stream")
+def ask_knowledge_stream(request: AskRequest):
+    question = request.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="질문이 비어 있습니다.")
+
+    def event_stream() -> Iterator[str]:
+        try:
+            question_embedding = embed_text(question)
+            cached = find_similar_ask(question_embedding)
+            if cached is not None:
+                payload, score = cached
+                sources = [
+                    SearchResultItem(**source) for source in payload.get("sources", [])
+                ]
+                yield _sse(
+                    {
+                        "type": "meta",
+                        "sources": [source.model_dump() for source in sources],
+                        "cached": True,
+                        "cache_source": "redis_semantic",
+                        "cache_score": round(score, 4),
+                    }
+                )
+                answer = str(payload.get("answer", ""))
+                if answer:
+                    yield _sse({"type": "token", "text": answer})
+                yield _sse({"type": "done"})
+                return
+
+            sources = retrieve_articles(
+                question,
+                limit=request.limit,
+                min_score=request.min_score,
+            )
+            source_payloads = [source.model_dump() for source in sources]
+            yield _sse(
+                {
+                    "type": "meta",
+                    "sources": source_payloads,
+                    "cached": False,
+                    "cache_source": None,
+                    "cache_score": None,
+                }
+            )
+
+            chunks: list[str] = []
+            for text in iter_answer_tokens(question, source_payloads):
+                chunks.append(text)
+                yield _sse({"type": "token", "text": text})
+
+            answer = "".join(chunks).strip()
+            if answer:
+                cache_ask_result(question, question_embedding, answer, source_payloads)
+            yield _sse({"type": "done"})
+        except Exception as exc:
+            yield _sse({"type": "error", "detail": f"RAG 답변 중 오류 발생: {exc}"})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/api/summarize", response_model=SummarizeResponse)

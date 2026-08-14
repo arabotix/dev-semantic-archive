@@ -24,15 +24,15 @@ URL 요청
 지식 검색 / RAG
   → (Ask) Redis 시맨틱 캐시 (유사 질문 HIT?)
        ├─ HIT  → 캐시된 답변 반환
-       └─ MISS → 질의 임베딩 → top-k 검색 → Claude 답변
+       └─ MISS → 질의 임베딩 → top-k 검색 → Claude 답변 스트리밍
                     → Redis에 질문·답변 캐시
 ```
 
 | 계층 | 역할 |
-|------|------|------|
+|------|------|
 | **SQLite** | 아티클·요약·태그·임베딩 영구 저장, 동일 URL 재사용 |
 | **로컬 임베딩** | `paraphrase-multilingual-MiniLM-L12-v2` + cosine 검색 |
-| **Claude API** | 요약·태그 생성, RAG 답변 |
+| **Claude API** | 요약·태그 생성, RAG 답변 스트리밍 |
 | **RAG** | 검색 결과 기반 질의응답 + 출처 |
 | **Redis** | 유사 요청/질문 시맨틱 캐시 |
 
@@ -55,13 +55,12 @@ URL 요청
 4. `.env` 기반 API Key 관리
 5. **SQLite 연동** — 동일 URL 재요청 시 DB 재사용, 이력 조회 (`GET /api/articles`)
 6. **벡터 임베딩 검색** — 요약 임베딩 저장, 자연어 검색 (`GET /api/search`)
-7. **RAG 질의응답** — 관련 요약 retrieval 후 Claude 답변 + 출처 (`POST /api/ask`)
+7. **RAG 질의응답** — 관련 요약 retrieval 후 Claude 답변 스트리밍 + 출처 (`POST /api/ask`, `POST /api/ask/stream`)
 8. **Redis 시맨틱 캐시** — 유사 아티클/질문 HIT 시 LLM 재호출 생략
 
 ### 예정
 1. 검색 UX·유사도 임계값·임베딩 모델 재평가
-2. RAG 답변 스트리밍
-3. (고민) `rag_pipeline` 단계 분리 리팩터링
+2. (고민) `rag_pipeline` 단계 분리 리팩터링
 
 ## 실행 방법 (Local)
 
@@ -124,7 +123,7 @@ llm-app/
 │   │   ├── main.py          # FastAPI 엔드포인트
 │   │   ├── db.py            # SQLite 저장/조회
 │   │   ├── embeddings.py    # 로컬 sentence-transformers 임베딩
-│   │   ├── rag.py           # RAG 질의응답
+│   │   ├── rag.py           # RAG 질의응답 (스트리밍 포함)
 │   │   ├── semantic_cache.py # Redis 시맨틱 캐시
 │   │   ├── scraper.py       # URL 크롤링
 │   │   └── summarizer.py    # Claude 요약·태그
