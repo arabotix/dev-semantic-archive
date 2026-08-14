@@ -14,6 +14,7 @@ from backend.app.db import (
     update_article_embedding,
 )
 from backend.app.embeddings import (
+    build_embedding_text,
     cosine_similarity,
     embed_article,
     embed_text,
@@ -21,6 +22,13 @@ from backend.app.embeddings import (
 )
 from backend.app.rag import answer_question
 from backend.app.scraper import scrape_article
+from backend.app.semantic_cache import (
+    cache_ask_result,
+    find_similar_article,
+    find_similar_ask,
+    is_redis_available,
+    upsert_article_cache,
+)
 from backend.app.summarizer import summarize_article
 
 app = FastAPI(title="LLM Article Summarizer API")
@@ -45,6 +53,7 @@ class SummarizeResponse(BaseModel):
     summary: list[str]
     tags: list[str]
     cached: bool = False
+    cache_source: str | None = None
     created_at: str | None = None
 
 
@@ -70,6 +79,9 @@ class AskRequest(BaseModel):
 class AskResponse(BaseModel):
     answer: str
     sources: list[SearchResultItem]
+    cached: bool = False
+    cache_source: str | None = None
+    cache_score: float | None = None
 
 
 def retrieve_articles(
@@ -112,16 +124,38 @@ def backfill_embeddings() -> int:
     for article in pending:
         vector = embed_article(article["title"], article["summary"], article["tags"])
         update_article_embedding(article["id"], vector, model_name)
+        upsert_article_cache(article, vector)
     return len(pending)
 
 
+def sync_existing_articles_to_redis() -> int:
+    model_name = get_embedding_model_name()
+    articles = list_articles_with_embeddings(model_name)
+    for article in articles:
+        embedding = article.get("embedding")
+        if embedding:
+            upsert_article_cache(article, embedding)
+    return len(articles)
+
+
 def embed_saved_article(
-    article_id: int, title: str, summary: list[str], tags: list[str]
+    article_id: int, title: str, summary: list[str], tags: list[str], url: str, created_at: str
 ) -> None:
     try:
         model_name = get_embedding_model_name()
         vector = embed_article(title, summary, tags)
         update_article_embedding(article_id, vector, model_name)
+        upsert_article_cache(
+            {
+                "id": article_id,
+                "url": url,
+                "title": title,
+                "summary": summary,
+                "tags": tags,
+                "created_at": created_at,
+            },
+            vector,
+        )
     except Exception as exc:
         print(f"[embed] failed for article {article_id}: {exc}")
 
@@ -130,19 +164,31 @@ def embed_saved_article(
 def on_startup() -> None:
     init_db()
 
-    def _warm_embeddings() -> None:
+    def _warm_caches() -> None:
         try:
             count = backfill_embeddings()
             print(f"[startup] embedding backfill done: {count} article(s)")
         except Exception as exc:
             print(f"[startup] embedding backfill skipped: {exc}")
 
-    Thread(target=_warm_embeddings, daemon=True).start()
+        if is_redis_available():
+            try:
+                synced = sync_existing_articles_to_redis()
+                print(f"[startup] redis semantic sync done: {synced} article(s)")
+            except Exception as exc:
+                print(f"[startup] redis semantic sync skipped: {exc}")
+        else:
+            print("[startup] redis unavailable — semantic cache offline")
+
+    Thread(target=_warm_caches, daemon=True).start()
 
 
 @app.get("/")
 def read_root():
-    return {"message": "FastAPI 서버가 정상적으로 작동 중입니다."}
+    return {
+        "message": "FastAPI 서버가 정상적으로 작동 중입니다.",
+        "redis_semantic_cache": is_redis_available(),
+    }
 
 
 @app.get("/api/articles", response_model=list[ArticleItem])
@@ -175,16 +221,36 @@ def ask_knowledge(request: AskRequest):
         raise HTTPException(status_code=400, detail="질문이 비어 있습니다.")
 
     try:
+        question_embedding = embed_text(question)
+        cached = find_similar_ask(question_embedding)
+        if cached is not None:
+            payload, score = cached
+            sources = [
+                SearchResultItem(**source) for source in payload.get("sources", [])
+            ]
+            return AskResponse(
+                answer=payload["answer"],
+                sources=sources,
+                cached=True,
+                cache_source="redis_semantic",
+                cache_score=round(score, 4),
+            )
+
         sources = retrieve_articles(
             question,
             limit=request.limit,
             min_score=request.min_score,
         )
-        answer = answer_question(
-            question,
-            [source.model_dump() for source in sources],
+        source_payloads = [source.model_dump() for source in sources]
+        answer = answer_question(question, source_payloads)
+        cache_ask_result(question, question_embedding, answer, source_payloads)
+        return AskResponse(
+            answer=answer,
+            sources=sources,
+            cached=False,
+            cache_source=None,
+            cache_score=None,
         )
-        return AskResponse(answer=answer, sources=sources)
     except HTTPException:
         raise
     except Exception as exc:
@@ -209,6 +275,7 @@ def summarize(request: SummarizeRequest, background_tasks: BackgroundTasks):
                     summary=existing["summary"],
                     tags=existing["tags"],
                     cached=True,
+                    cache_source="sqlite_url",
                     created_at=existing["created_at"],
                 )
 
@@ -218,6 +285,27 @@ def summarize(request: SummarizeRequest, background_tasks: BackgroundTasks):
             raise HTTPException(
                 status_code=400, detail="본문 내용을 읽어올 수 없는 URL입니다."
             )
+
+        # Semantic cache: similar title/content already summarized → skip Claude.
+        if not request.force:
+            probe_text = build_embedding_text(
+                scraped_data["title"],
+                [scraped_data["content"][:500]],
+                [],
+            )
+            probe_embedding = embed_text(probe_text)
+            similar = find_similar_article(probe_embedding)
+            if similar is not None:
+                article, _score = similar
+                return SummarizeResponse(
+                    id=article.get("id"),
+                    title=article["title"],
+                    summary=article["summary"],
+                    tags=article["tags"],
+                    cached=True,
+                    cache_source="redis_semantic",
+                    created_at=article.get("created_at"),
+                )
 
         result = summarize_article(scraped_data["title"], scraped_data["content"])
         summary = result.get("summary", [])
@@ -237,6 +325,8 @@ def summarize(request: SummarizeRequest, background_tasks: BackgroundTasks):
             saved["title"],
             saved["summary"],
             saved["tags"],
+            saved["url"],
+            saved["created_at"],
         )
 
         return SummarizeResponse(
@@ -245,6 +335,7 @@ def summarize(request: SummarizeRequest, background_tasks: BackgroundTasks):
             summary=saved["summary"],
             tags=saved["tags"],
             cached=False,
+            cache_source=None,
             created_at=saved["created_at"],
         )
 

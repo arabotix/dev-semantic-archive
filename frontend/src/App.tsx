@@ -26,6 +26,7 @@ interface SummarizeResponse {
   summary: string[];
   tags: string[];
   cached: boolean;
+  cache_source?: string | null;
   created_at: string | null;
 }
 
@@ -45,6 +46,15 @@ interface SearchResultItem extends ArticleItem {
 interface AskResponse {
   answer: string;
   sources: SearchResultItem[];
+  cached?: boolean;
+  cache_source?: string | null;
+  cache_score?: number | null;
+}
+
+function cacheLabel(source?: string | null): string {
+  if (source === 'redis_semantic') return 'Redis 시맨틱 캐시';
+  if (source === 'sqlite_url') return 'DB 캐시';
+  return '캐시';
 }
 
 function formatKst(iso: string | null | undefined): string {
@@ -495,7 +505,9 @@ function App() {
                   <span className="result-card__category">SUMMARY RESULT</span>
                   <div className="result-card__meta-right">
                     {result.cached ? (
-                      <span className="status-pill status-pill--cached">DB 캐시</span>
+                      <span className="status-pill status-pill--cached">
+                        {cacheLabel(result.cache_source)}
+                      </span>
                     ) : (
                       <span className="status-pill status-pill--fresh">새로 요약</span>
                     )}
@@ -581,9 +593,20 @@ function App() {
               <div className="result-card rag-card">
                 <div className="result-card__meta">
                   <span className="result-card__category">RAG ANSWER</span>
-                  <span className="status-pill status-pill--fresh">
-                    출처 {askResult.sources.length}개
-                  </span>
+                  <div className="result-card__meta-right">
+                    {askResult.cached ? (
+                      <span className="status-pill status-pill--cached">
+                        {cacheLabel(askResult.cache_source)}
+                        {askResult.cache_score != null
+                          ? ` ${(askResult.cache_score * 100).toFixed(1)}%`
+                          : ''}
+                      </span>
+                    ) : (
+                      <span className="status-pill status-pill--fresh">
+                        출처 {askResult.sources.length}개
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <p className="rag-answer">{askResult.answer}</p>
 

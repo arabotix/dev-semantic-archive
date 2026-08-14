@@ -2,7 +2,7 @@
 
 개발 아티클 URL을 넣으면 AI가 **핵심 3줄 요약·태그**를 추출하고, 쌓인 지식을 저장·재사용하는 **개인 AI 지식 창고**입니다.
 
-현재는 **SQLite 영구 저장 + 로컬 임베딩 검색 + RAG 질의응답**까지 동작하며, 이후 **Redis 시맨틱 캐시**를 점진적으로 확장할 예정입니다.
+현재는 **SQLite 영구 저장 + 로컬 임베딩 검색 + RAG 질의응답 + Redis 시맨틱 캐시**까지 동작합니다.
 
 ## Demo
 
@@ -14,14 +14,18 @@
 URL 요청
   → SQLite URL 캐시 HIT?
        ├─ HIT  → 저장된 요약 즉시 반환
-       └─ MISS → 크롤링 → Claude 요약
-                    → SQLite 저장 (요약·태그·임베딩)
+       └─ MISS → 크롤링
+                    → Redis 시맨틱 캐시 (유사 아티클 HIT?)
+                         ├─ HIT  → 캐시된 요약 반환 (Claude 생략)
+                         └─ MISS → Claude 요약
+                                      → SQLite 저장
+                                      → Redis 적재
 
 지식 검색 / RAG
-  → 질의 임베딩
-  → 저장된 아티클 벡터와 cosine 유사도 비교
-  → (검색) 상위 결과 반환
-  → (RAG) top-k 요약을 context로 Claude 답변 + 출처
+  → (Ask) Redis 시맨틱 캐시 (유사 질문 HIT?)
+       ├─ HIT  → 캐시된 답변 반환
+       └─ MISS → 질의 임베딩 → top-k 검색 → Claude 답변
+                    → Redis에 질문·답변 캐시
 ```
 
 | 계층 | 역할 | 상태 |
@@ -30,7 +34,7 @@ URL 요청
 | **로컬 임베딩** | `paraphrase-multilingual-MiniLM-L12-v2` + cosine 검색 | 현재 |
 | **Claude API** | 요약·태그 생성, RAG 답변 | 현재 |
 | **RAG** | 검색 결과 기반 질의응답 + 출처 | 현재 |
-| **Redis** | 유사 요청 시맨틱 캐시 | 예정 |
+| **Redis** | 유사 요청/질문 시맨틱 캐시 | 현재 |
 
 ## Tech Stack
 
@@ -39,7 +43,7 @@ URL 요청
 - **LLM:** Anthropic Claude
 - **DB:** SQLite (영구 저장)
 - **Embedding:** sentence-transformers (`paraphrase-multilingual-MiniLM-L12-v2`)
-- **Cache:** Redis (시맨틱 캐싱, 예정)
+- **Cache:** Redis (시맨틱 캐싱)
 - **기타:** BeautifulSoup (크롤링), python-dotenv
 
 ## 핵심 기능
@@ -52,12 +56,12 @@ URL 요청
 5. **SQLite 연동** — 동일 URL 재요청 시 DB 재사용, 이력 조회 (`GET /api/articles`)
 6. **벡터 임베딩 검색** — 요약 임베딩 저장, 자연어 검색 (`GET /api/search`)
 7. **RAG 질의응답** — 관련 요약 retrieval 후 Claude 답변 + 출처 (`POST /api/ask`)
+8. **Redis 시맨틱 캐시** — 유사 아티클/질문 HIT 시 LLM 재호출 생략
 
 ### 예정
-1. **Redis 시맨틱 캐싱** — 유사 요청 HIT 시 LLM 재호출 생략
-2. 검색 UX·유사도 임계값·임베딩 모델 재평가
-3. (선택) RAG 답변 스트리밍
-4. (선택) `rag_pipeline` 단계 분리 리팩터링
+1. 검색 UX·유사도 임계값·임베딩 모델 재평가
+2. (선택) RAG 답변 스트리밍
+3. (선택) `rag_pipeline` 단계 분리 리팩터링
 
 ## 실행 방법 (Local)
 
@@ -70,6 +74,14 @@ cd dev-semantic-archive
 루트에 `.env` 파일 생성:
 ```env
 ANTHROPIC_API_KEY=api_key
+REDIS_URL=redis://127.0.0.1:6379/0
+```
+
+Redis는 선택입니다. 없어도 서버는 뜨며, 시맨틱 캐시만 비활성됩니다.
+
+```bash
+# Redis (Docker)
+docker compose up -d redis
 ```
 
 ### 의존성 설치
@@ -113,6 +125,7 @@ llm-app/
 │   │   ├── db.py            # SQLite 저장/조회
 │   │   ├── embeddings.py    # 로컬 sentence-transformers 임베딩
 │   │   ├── rag.py           # RAG 질의응답
+│   │   ├── semantic_cache.py # Redis 시맨틱 캐시
 │   │   ├── scraper.py       # URL 크롤링
 │   │   └── summarizer.py    # Claude 요약·태그
 │   ├── data/                # archive.db (로컬, git 제외)
@@ -125,6 +138,7 @@ llm-app/
 │   └── package.json
 ├── docs/
 │   └── demo.gif             # README 데모
+├── docker-compose.yml       # Redis
 ├── .env                     # 로컬 전용 (git 제외)
 ├── .gitignore
 ├── package.json             # concurrently로 동시 실행
