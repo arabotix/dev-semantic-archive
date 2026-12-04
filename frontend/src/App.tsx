@@ -1,34 +1,14 @@
-import { startTransition, useEffect, useState, type SubmitEvent } from 'react';
+import { startTransition, useEffect, useMemo, useState, type SubmitEvent } from 'react';
 import axios from 'axios';
 import './App.css';
 
-const API_BASE = 'http://127.0.0.1:8000';
+const API_BASE = import.meta.env.DEV ? 'http://127.0.0.1:8000' : '';
 
-const SUMMARIZE_STEPS = [
-  '페이지 본문을 읽는 중…',
-  'Claude로 핵심 요약·태그 생성 중…',
-  '결과를 정리하는 중…',
+const ANALYZE_STEPS = [
+  '본문을 추출하는 중…',
+  '구조화 분석(요약·태그·활용) 중…',
+  '저장·임베딩·연관 지식 연결 중…',
 ] as const;
-
-const SAMPLE_RESULT = {
-  title: '예시: 벡터 검색으로 관련 문서를 찾는 방법',
-  summary: [
-    '임베딩으로 문서를 벡터화하면 키워드가 달라도 의미적으로 비슷한 글을 찾을 수 있습니다.',
-    '저장된 요약과 질의의 코사인 유사도를 비교해 상위 결과를 보여줍니다.',
-    '같은 URL은 DB 캐시로 재사용해 LLM 호출 비용을 줄입니다.',
-  ],
-  tags: ['임베딩', '벡터검색', '캐시'],
-} as const;
-
-interface SummarizeResponse {
-  id: number | null;
-  title: string;
-  summary: string[];
-  tags: string[];
-  cached: boolean;
-  cache_source?: string | null;
-  created_at: string | null;
-}
 
 interface ArticleItem {
   id: number;
@@ -36,16 +16,47 @@ interface ArticleItem {
   title: string;
   summary: string[];
   tags: string[];
+  use_case?: string[];
+  action_point?: string;
+  source_type?: string;
   created_at: string;
 }
 
-interface SearchResultItem extends ArticleItem {
+interface RelatedArticle extends ArticleItem {
+  score?: number | null;
+  match_reason?: 'shared_tag' | 'embedding' | 'both';
+  shared_tags?: string[];
+}
+
+interface AnalyzeResponse {
+  id: number;
+  url: string;
+  title: string;
+  summary: string[];
+  summary_lines?: string[];
+  tags: string[];
+  use_case: string[];
+  action_point: string;
+  source_type: string;
+  cached: boolean;
+  cache_source?: string | null;
+  created_at: string | null;
+  related: RelatedArticle[];
+}
+
+interface DraftResponse {
+  format: 'team_share' | 'review_memo';
+  title: string;
+  content: string;
+}
+
+interface AskSource extends ArticleItem {
   score: number;
 }
 
 interface AskResponse {
   answer: string;
-  sources: SearchResultItem[];
+  sources: AskSource[];
   cached?: boolean;
   cache_source?: string | null;
   cache_score?: number | null;
@@ -71,182 +82,411 @@ function formatKst(iso: string | null | undefined): string {
   });
 }
 
-async function fetchArticles(signal?: AbortSignal): Promise<ArticleItem[]> {
+function matchReasonLabel(reason?: string): string {
+  if (reason === 'shared_tag') return '같은 주제 태그';
+  if (reason === 'both') return '태그·내용 모두 유사';
+  return '내용이 비슷한 지식';
+}
+
+function renderShareBody(content: string) {
+  return content.split(/(\[\d+\])/g).map((part, index) =>
+    /^\[\d+\]$/.test(part) ? <strong key={index}>{part}</strong> : part,
+  );
+}
+
+function axiosDetail(err: unknown): string {
+  if (!axios.isAxiosError(err)) {
+    return err instanceof Error ? err.message : '요청 중 오류가 발생했습니다.';
+  }
+  const data = err.response?.data as
+    | {
+        detail?:
+          | string
+          | { message?: string; code?: string }
+          | Array<{ msg?: string; message?: string }>;
+      }
+    | undefined;
+  const detail = data?.detail;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => item?.msg || item?.message)
+      .filter(Boolean);
+    if (messages.length) return messages.join(' / ');
+  }
+  if (detail && typeof detail === 'object' && 'message' in detail && detail.message) {
+    return detail.message;
+  }
+  return '요청 중 오류가 발생했습니다.';
+}
+
+async function copyText(text: string): Promise<boolean> {
+  const value = text.trim();
+  if (!value) return false;
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    try {
+      const area = document.createElement('textarea');
+      area.value = value;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.left = '-9999px';
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(area);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+const SEED_URL_PREFIX = 'https://demo.dev-semantic-archive.local/seed/';
+
+function isSeedArticle(article: ArticleItem): boolean {
+  return article.url.startsWith(SEED_URL_PREFIX);
+}
+
+async function fetchArticles(params?: {
+  q?: string;
+  tag?: string;
+  demoOnly?: boolean;
+  signal?: AbortSignal;
+}): Promise<ArticleItem[]> {
   const response = await axios.get<ArticleItem[]>(`${API_BASE}/api/articles`, {
-    params: { limit: 20 },
-    signal,
+    params: {
+      limit: 50,
+      q: params?.q || undefined,
+      tag: params?.tag || undefined,
+      demo_only: params?.demoOnly ? true : undefined,
+      demo_first: true,
+    },
+    signal: params?.signal,
   });
   return response.data;
 }
 
 function App() {
+  const [theme, setTheme] = useState<'dark' | 'light'>('light');
   const [url, setUrl] = useState('');
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteTitle, setPasteTitle] = useState('');
+  const [pasteContent, setPasteContent] = useState('');
   const [loading, setLoading] = useState(false);
   const [loadingStep, setLoadingStep] = useState(0);
-  const [result, setResult] = useState<SummarizeResponse | null>(null);
+  const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [theme, setTheme] = useState<'dark' | 'light'>('light');
+  const [result, setResult] = useState<AnalyzeResponse | null>(null);
+  const [tagInput, setTagInput] = useState('');
+  const [tagSaving, setTagSaving] = useState(false);
+
   const [articles, setArticles] = useState<ArticleItem[]>([]);
-  const [historyError, setHistoryError] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchLoading, setSearchLoading] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
-  const [searchResults, setSearchResults] = useState<SearchResultItem[] | null>(null);
-  const [hasSearched, setHasSearched] = useState(false);
+  const [allTags, setAllTags] = useState<string[]>([]);
+  const [libraryQuery, setLibraryQuery] = useState('');
+  const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
+  const [libraryLoading, setLibraryLoading] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [demoOnly, setDemoOnly] = useState(false);
+  const [articleTotal, setArticleTotal] = useState(0);
+
+  const [draftOpen, setDraftOpen] = useState(false);
+  const [draftLoading, setDraftLoading] = useState(false);
+  const [draft, setDraft] = useState<DraftResponse | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const [ragOpen, setRagOpen] = useState(false);
   const [askQuestion, setAskQuestion] = useState('');
   const [askLoading, setAskLoading] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
   const [askResult, setAskResult] = useState<AskResponse | null>(null);
 
-  const toggleTheme = () => {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
-  };
-
   const isDark = theme === 'dark';
 
-  const showArticle = (article: ArticleItem) => {
-    setUrl(article.url);
-    setError(null);
-    setResult({
-      id: article.id,
-      title: article.title,
-      summary: article.summary,
-      tags: article.tags,
-      cached: true,
-      created_at: article.created_at,
-    });
-  };
-
-  const refreshArticles = async () => {
+  const refreshLibrary = async (opts?: {
+    q?: string;
+    tag?: string | null;
+    demoOnly?: boolean;
+  }) => {
+    setLibraryLoading(true);
+    setLibraryError(null);
+    const useDemoOnly = opts?.demoOnly ?? demoOnly;
     try {
-      const data = await fetchArticles();
+      const [items, tags, allItems] = await Promise.all([
+        fetchArticles({
+          q: opts?.q,
+          tag: opts?.tag || undefined,
+          demoOnly: useDemoOnly,
+        }),
+        axios.get<string[]>(`${API_BASE}/api/tags`).then((res) => res.data),
+        fetchArticles({}),
+      ]);
       startTransition(() => {
-        setArticles(data);
-        setHistoryError(null);
+        setArticles(items);
+        setAllTags(tags);
+        setArticleTotal(allItems.length);
       });
     } catch (err) {
-      console.error(err);
-      startTransition(() => {
-        setHistoryError('저장된 요약을 불러오지 못했습니다. 서버가 켜져 있는지 확인해 주세요.');
-      });
+      setLibraryError(axiosDetail(err));
+    } finally {
+      setLibraryLoading(false);
     }
   };
 
   useEffect(() => {
     const controller = new AbortController();
-    let cancelled = false;
-    let attempt = 0;
-    let retryTimer: number | undefined;
-
-    const load = () => {
-      fetchArticles(controller.signal)
-        .then((data) => {
-          if (cancelled) return;
-          startTransition(() => {
-            setArticles(data);
-            setHistoryError(null);
-          });
-        })
-        .catch((err: unknown) => {
-          if (cancelled) return;
-          if (axios.isCancel(err) || (axios.isAxiosError(err) && err.code === 'ERR_CANCELED')) {
-            return;
-          }
-          console.error(err);
-          attempt += 1;
-          if (attempt < 6) {
-            retryTimer = window.setTimeout(load, attempt * 700);
-            return;
-          }
-          startTransition(() => {
-            setHistoryError('저장된 요약을 불러오지 못했습니다. 서버가 켜져 있는지 확인해 주세요.');
-          });
-        });
-    };
-
-    load();
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-      if (retryTimer !== undefined) {
-        window.clearTimeout(retryTimer);
-      }
-    };
+    void refreshLibrary();
+    return () => controller.abort();
   }, []);
 
-  const summarizeUrl = async (targetUrl: string, force = false) => {
-    const trimmed = targetUrl.trim();
-    if (!trimmed) return;
-
-    setLoading(true);
+  useEffect(() => {
+    if (!loading) return;
     setLoadingStep(0);
+    const timers = [
+      window.setTimeout(() => setLoadingStep(1), 900),
+      window.setTimeout(() => setLoadingStep(2), 1800),
+    ];
+    return () => timers.forEach((id) => window.clearTimeout(id));
+  }, [loading]);
+
+  const filteredHint = useMemo(() => {
+    if (activeTag && libraryQuery) return `"${libraryQuery}" + #${activeTag}`;
+    if (activeTag) return `#${activeTag}`;
+    if (libraryQuery) return `"${libraryQuery}"`;
+    return null;
+  }, [activeTag, libraryQuery]);
+
+  const showArticleAsResult = async (article: ArticleItem) => {
+    setUrl(article.url.startsWith('paste://') ? '' : article.url);
     setError(null);
-    setResult(null);
-
-    const stepTimer = window.setInterval(() => {
-      setLoadingStep((prev) => Math.min(prev + 1, SUMMARIZE_STEPS.length - 1));
-    }, 2200);
-
+    let related: RelatedArticle[] = [];
     try {
-      const response = await axios.post<SummarizeResponse>(`${API_BASE}/api/summarize`, {
-        url: trimmed,
-        force,
-      });
+      const res = await axios.get<RelatedArticle[]>(
+        `${API_BASE}/api/articles/${article.id}/related`,
+      );
+      related = res.data;
+    } catch {
+      related = [];
+    }
+    setResult({
+      id: article.id,
+      url: article.url,
+      title: article.title,
+      summary: article.summary,
+      summary_lines: article.summary,
+      tags: article.tags,
+      use_case: article.use_case || [],
+      action_point: article.action_point || '',
+      source_type: article.source_type || 'url',
+      cached: true,
+      cache_source: 'sqlite_url',
+      created_at: article.created_at,
+      related,
+    });
+  };
+
+  const runAnalyze = async (payload: {
+    url?: string;
+    title?: string;
+    content?: string;
+    source_type: 'url' | 'paste';
+    force?: boolean;
+  }) => {
+    setLoading(true);
+    setError(null);
+    setCopied(false);
+    try {
+      const response = await axios.post<AnalyzeResponse>(`${API_BASE}/api/analyze`, payload);
       setResult(response.data);
-      setUrl(trimmed);
-      await refreshArticles();
-    } catch (err: unknown) {
-      console.error(err);
-      const detail = axios.isAxiosError(err)
-        ? (err.response?.data as { detail?: string } | undefined)?.detail
-        : undefined;
-      setError(detail || '아티클을 요약하는 중 오류가 발생했습니다. URL을 확인해 주세요.');
+      if (payload.source_type === 'paste') {
+        setPasteOpen(false);
+      }
+      await refreshLibrary({ q: libraryQuery, tag: activeTag });
+    } catch (err) {
+      if (axios.isAxiosError(err) && err.response?.status === 422) {
+        const detail = err.response.data?.detail as
+          | { code?: string; message?: string; title?: string; partial_content?: string }
+          | undefined;
+        if (detail?.code === 'needs_fallback') {
+          setPasteOpen(true);
+          if (detail.title) setPasteTitle(detail.title);
+          if (detail.partial_content) setPasteContent(detail.partial_content);
+          setError(detail.message || '본문 추출에 실패했습니다. 아래에 직접 붙여넣어 주세요.');
+          return;
+        }
+      }
+      setResult(null);
+      setError(axiosDetail(err));
     } finally {
-      window.clearInterval(stepTimer);
       setLoading(false);
-      setLoadingStep(0);
     }
   };
 
-  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
+  const handleAnalyzeUrl = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    await summarizeUrl(url, false);
+    const target = url.trim();
+    if (!target) return;
+    await runAnalyze({ url: target, source_type: 'url' });
   };
 
-  const handleForceRefresh = async () => {
-    if (!url.trim()) return;
-    await summarizeUrl(url, true);
+  const handleAnalyzePaste = async () => {
+    const content = pasteContent.trim();
+    if (!content) {
+      setError('붙여넣을 본문이나 메모를 입력해 주세요.');
+      return;
+    }
+    if (content.length < 100) {
+      setError(`본문이 너무 짧습니다. 최소 100자 이상 입력해 주세요. (현재 ${content.length}자)`);
+      return;
+    }
+    await runAnalyze({
+      url: url.trim() || undefined,
+      title: pasteTitle.trim() || undefined,
+      content,
+      source_type: 'paste',
+      force: true,
+    });
   };
 
-  const handleSelectArticle = (article: ArticleItem) => {
-    showArticle(article);
-  };
-
-  const handleSearch = async (e: SubmitEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const query = searchQuery.trim();
-    if (!query) return;
-
-    setSearchLoading(true);
-    setSearchError(null);
-    setHasSearched(true);
-
+  const handleSeed = async () => {
+    setSeeding(true);
+    setError(null);
     try {
-      const response = await axios.get<SearchResultItem[]>(`${API_BASE}/api/search`, {
-        params: { q: query, limit: 5 },
-      });
-      setSearchResults(response.data);
-    } catch (err: unknown) {
-      console.error(err);
-      const detail = axios.isAxiosError(err)
-        ? (err.response?.data as { detail?: string } | undefined)?.detail
-        : undefined;
-      setSearchResults(null);
-      setSearchError(detail || '검색 중 오류가 발생했습니다.');
+      const res = await axios.post<{ inserted: number; updated: number; articles: ArticleItem[] }>(
+        `${API_BASE}/api/demo/seed`,
+      );
+      setDemoOnly(true);
+      setActiveTag(null);
+      setLibraryQuery('');
+      setSelectedIds([]);
+      await refreshLibrary({ q: '', tag: null, demoOnly: true });
+      const first = res.data.articles[0];
+      if (first) {
+        await showArticleAsResult(first);
+      }
+    } catch (err) {
+      setError(axiosDetail(err));
     } finally {
-      setSearchLoading(false);
+      setSeeding(false);
     }
+  };
+
+  const handleLibrarySearch = async (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    await refreshLibrary({ q: libraryQuery, tag: activeTag });
+  };
+
+  const handleTagFilter = async (tag: string | null) => {
+    const next = activeTag === tag ? null : tag;
+    setActiveTag(next);
+    await refreshLibrary({ q: libraryQuery, tag: next });
+  };
+
+  const toggleSelect = (id: number) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const removeTag = async (tag: string) => {
+    if (!result?.id) return;
+    const currentTags = Array.isArray(result.tags) ? result.tags : [];
+    const next = currentTags.filter((item) => item !== tag);
+    if (next.length === 0) {
+      setError('태그는 최소 1개 이상 남겨 주세요.');
+      return;
+    }
+    setTagSaving(true);
+    setError(null);
+    try {
+      const res = await axios.patch<ArticleItem>(`${API_BASE}/api/articles/${result.id}/tags`, {
+        tags: next,
+      });
+      setResult((prev) => (prev ? { ...prev, tags: res.data.tags || next } : prev));
+      await refreshLibrary({ q: libraryQuery, tag: activeTag });
+    } catch (err) {
+      setError(axiosDetail(err));
+    } finally {
+      setTagSaving(false);
+    }
+  };
+
+  const addTag = async () => {
+    if (!result?.id) return;
+    const value = tagInput.trim();
+    if (!value) {
+      setError('추가할 태그를 입력해 주세요.');
+      return;
+    }
+    const currentTags = Array.isArray(result.tags) ? result.tags : [];
+    if (currentTags.some((tag) => tag.toLowerCase() === value.toLowerCase())) {
+      setTagInput('');
+      return;
+    }
+    setTagSaving(true);
+    setError(null);
+    try {
+      const res = await axios.patch<ArticleItem>(`${API_BASE}/api/articles/${result.id}/tags`, {
+        tags: [...currentTags, value],
+      });
+      setResult((prev) => (prev ? { ...prev, tags: res.data.tags || [...currentTags, value] } : prev));
+      setTagInput('');
+      await refreshLibrary({ q: libraryQuery, tag: activeTag });
+    } catch (err) {
+      setError(axiosDetail(err));
+    } finally {
+      setTagSaving(false);
+    }
+  };
+
+  const openDraft = async (
+    format: 'team_share' | 'review_memo',
+    ids?: number[],
+  ) => {
+    const articleIds = (ids && ids.length > 0 ? ids : result?.id ? [result.id] : selectedIds)
+      .map((id) => Number(id))
+      .filter((id) => Number.isFinite(id) && id > 0);
+    if (articleIds.length === 0) {
+      setError('초안을 만들 지식을 선택해 주세요.');
+      return;
+    }
+    setDraftLoading(true);
+    setDraftOpen(true);
+    setCopied(false);
+    setDraft(null);
+    setError(null);
+    try {
+      const res = await axios.post<DraftResponse>(`${API_BASE}/api/drafts`, {
+        article_ids: articleIds,
+        format,
+      });
+      if (!res.data?.content?.trim()) {
+        throw new Error('초안 내용이 비어 있습니다. 다른 항목으로 다시 시도해 주세요.');
+      }
+      setDraft(res.data);
+    } catch (err) {
+      setDraftOpen(false);
+      setError(axiosDetail(err));
+    } finally {
+      setDraftLoading(false);
+    }
+  };
+
+  const copyDraft = async () => {
+    if (!draft?.content?.trim()) {
+      setError('복사할 초안이 없습니다.');
+      return;
+    }
+    const ok = await copyText(draft.content);
+    if (!ok) {
+      setError('클립보드 복사에 실패했습니다. 텍스트를 직접 선택해 복사해 주세요.');
+      return;
+    }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1800);
   };
 
   const handleAsk = async (e: SubmitEvent<HTMLFormElement>) => {
@@ -265,31 +505,18 @@ function App() {
         body: JSON.stringify({ question, limit: 3 }),
       });
 
-      if (!response.ok) {
-        let detail = '질문 답변 중 오류가 발생했습니다.';
-        try {
-          const payload = (await response.json()) as { detail?: string };
-          if (payload.detail) detail = payload.detail;
-        } catch {
-          // ignore JSON parse errors for non-JSON error bodies
-        }
-        throw new Error(detail);
-      }
-
-      if (!response.body) {
-        throw new Error('스트리밍 응답을 받지 못했습니다.');
+      if (!response.ok || !response.body) {
+        throw new Error('질문 답변 중 오류가 발생했습니다.');
       }
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
       let answer = '';
-      let sawDone = false;
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-
         buffer += decoder.decode(value, { stream: true });
         const parts = buffer.split('\n\n');
         buffer = parts.pop() ?? '';
@@ -300,15 +527,13 @@ function App() {
             .map((line) => line.trimEnd())
             .find((line) => line.startsWith('data:'));
           if (!dataLine) continue;
-
           const raw = dataLine.slice(5).trim();
-          if (!raw || raw === '[DONE]') continue;
-
+          if (!raw) continue;
           let event: {
             type: string;
             text?: string;
             detail?: string;
-            sources?: SearchResultItem[];
+            sources?: AskSource[];
             cached?: boolean;
             cache_source?: string | null;
             cache_score?: number | null;
@@ -320,44 +545,29 @@ function App() {
           }
 
           if (event.type === 'meta') {
-            setAskResult((prev) => ({
-              answer: prev?.answer ?? '',
+            setAskResult({
+              answer: '',
               sources: event.sources ?? [],
               cached: Boolean(event.cached),
               cache_source: event.cache_source ?? null,
               cache_score: event.cache_score ?? null,
-            }));
+            });
           } else if (event.type === 'token' && event.text) {
             answer += event.text;
-            const nextAnswer = answer;
+            const next = answer;
             setAskResult((prev) =>
               prev
-                ? { ...prev, answer: nextAnswer }
-                : {
-                    answer: nextAnswer,
-                    sources: [],
-                    cached: false,
-                    cache_source: null,
-                    cache_score: null,
-                  },
+                ? { ...prev, answer: next }
+                : { answer: next, sources: [], cached: false },
             );
           } else if (event.type === 'error') {
             throw new Error(event.detail || '질문 답변 중 오류가 발생했습니다.');
-          } else if (event.type === 'done') {
-            sawDone = true;
           }
         }
       }
-
-      if (!sawDone && !answer.trim()) {
-        throw new Error('답변을 받지 못했습니다. 잠시 후 다시 시도해 주세요.');
-      }
-    } catch (err: unknown) {
-      console.error(err);
-      const detail =
-        err instanceof Error ? err.message : '질문 답변 중 오류가 발생했습니다.';
+    } catch (err) {
       setAskResult(null);
-      setAskError(detail);
+      setAskError(err instanceof Error ? err.message : '질문 답변 중 오류가 발생했습니다.');
     } finally {
       setAskLoading(false);
     }
@@ -367,376 +577,475 @@ function App() {
     <div className="app" data-theme={theme}>
       <header className="topbar">
         <div className="topbar__copy">
-          <div className="app__badge">AI-Powered Article Summarizer</div>
+          <div className="app__badge">사내 생성형 AI 업무혁신 데모</div>
           <h1 className="app__title">
-            긴 기술 아티클도 <span className="app__highlight">핵심 3줄</span>로 똑똑하게
+            자료 하나면 <span className="app__highlight">추출 → 저장 → 재사용</span>
           </h1>
           <p className="app__subtitle">
-            복잡한 개발 블로그와 아티클 URL을 입력하면, 핵심 요약과 기술 태그를 자동으로 추출합니다.
+            개발·기획·운영 누구나 URL이나 텍스트를 넣으면, 연관 지식과 공유/검토 초안까지 바로 만듭니다.
           </p>
         </div>
-
-        <button type="button" onClick={toggleTheme} className="theme-toggle" title="테마 변경">
-          <span>{isDark ? 'Dark' : 'Light'}</span>
-          <div className="theme-toggle__track" data-mode={theme}>
-            <div className="theme-toggle__thumb" />
-          </div>
+        <button
+          type="button"
+          className="theme-toggle"
+          onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+          aria-label="테마 전환"
+        >
+          <span className={`theme-toggle__track${isDark ? ' is-dark' : ''}`}>
+            <span className="theme-toggle__thumb" />
+          </span>
+          <span className="theme-toggle__label">{isDark ? 'Dark' : 'Light'}</span>
         </button>
       </header>
 
-      <div className="workspace">
-        <aside className="pane pane--search">
-          <section className="section">
-            <div className="section__head">
-              <h2 className="section__title">지식 검색</h2>
-              <span className="section__meta">임베딩 유사도</span>
-            </div>
+      <section className="input-bar">
+        <form onSubmit={handleAnalyzeUrl} className="input-bar__form">
+          <input
+            type="url"
+            className="input-bar__url"
+            placeholder="https://… 아티클·자료 URL"
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            required={!pasteOpen}
+          />
+          <button type="submit" className="btn-primary" disabled={loading || seeding}>
+            {loading ? '분석 중…' : '분석하기'}
+          </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => void handleSeed()}
+            disabled={loading || seeding}
+          >
+            {seeding ? '시드 중…' : '샘플 4건 불러오기'}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => setPasteOpen((prev) => !prev)}
+          >
+            {pasteOpen ? '붙여넣기 닫기' : '본문 직접 붙여넣기'}
+          </button>
+        </form>
 
-            <form onSubmit={handleSearch} className="search-form">
-              <div className="input-row">
-                <input
-                  type="search"
-                  placeholder="예: 벡터 검색, RAG, 캐시 전략"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  required
-                  className="input-row__field"
-                />
-                <button type="submit" disabled={searchLoading} className="input-row__submit">
-                  {searchLoading ? '검색 중...' : '검색'}
+        {pasteOpen && (
+          <div className="fallback-panel">
+            <div className="fallback-panel__head">
+              <strong>Fallback · 본문/메모 직접 입력</strong>
+              <span>URL 추출이 안 되면 회의 메모·메일·문서 일부를 붙여넣어 분석하세요.</span>
+            </div>
+            <input
+              type="text"
+              className="input-bar__url"
+              placeholder="제목 (선택)"
+              value={pasteTitle}
+              onChange={(e) => setPasteTitle(e.target.value)}
+            />
+            <textarea
+              className="fallback-panel__textarea"
+              placeholder="아티클 본문, 회의 메모, 메일 내용을 붙여넣으세요 (최소 100자)"
+              value={pasteContent}
+              onChange={(e) => setPasteContent(e.target.value)}
+              rows={7}
+            />
+            <div className="fallback-panel__actions">
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => void handleAnalyzePaste()}
+                disabled={loading}
+              >
+                붙여넣기 분석
+              </button>
+            </div>
+          </div>
+        )}
+
+        {error && <p className="hint hint--error">{error}</p>}
+        {loading && (
+          <div className="loading-panel" aria-live="polite">
+            <div className="loading-panel__spinner" />
+            <div className="loading-panel__body">
+              <strong className="loading-panel__title">파이프라인 진행 중</strong>
+              <p className="loading-panel__step">{ANALYZE_STEPS[loadingStep]}</p>
+            </div>
+          </div>
+        )}
+      </section>
+
+      <div className="demo-layout">
+        <main className="demo-main">
+          {!result && !loading && (
+            <div className="empty-state">
+              <h2>아직 분석 결과가 없습니다</h2>
+              <p>
+                URL 분석이나 <strong>샘플 4건 불러오기</strong>로 시작해 보세요.
+                연관 지식 연결과 팀 공유/검토 초안 복사를 바로 시연할 수 있습니다.
+              </p>
+            </div>
+          )}
+
+          {result && (
+            <article className="result-card result-card--demo">
+              <div className="result-card__meta">
+                <span className="result-card__category">ANALYSIS RESULT</span>
+                <div className="result-card__meta-right">
+                  {result.cached ? (
+                    <span className="status-pill status-pill--cached">
+                      {cacheLabel(result.cache_source)}
+                    </span>
+                  ) : (
+                    <span className="status-pill status-pill--fresh">신규 분석</span>
+                  )}
+                  {result.created_at && (
+                    <span className="entry__time">{formatKst(result.created_at)}</span>
+                  )}
+                </div>
+              </div>
+
+              <h2 className="result-card__title">{result.title || '제목 없음'}</h2>
+
+              {(result.use_case || []).length > 0 && (
+                <div className="badge-row" aria-label="활용 업무">
+                  {(result.use_case || []).map((item) => (
+                    <span key={item} className="use-badge">
+                      {item}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <h3 className="summary__heading">핵심 3줄 요약</h3>
+              <ol className="summary__list">
+                {(result.summary || []).filter(Boolean).length > 0 ? (
+                  (result.summary || []).filter(Boolean).map((line, idx) => (
+                    <li key={`sum-${idx}`} className="summary__item">
+                      <span className="summary__num">{idx + 1}</span>
+                      <span className="summary__text">{line}</span>
+                    </li>
+                  ))
+                ) : (
+                  <li className="summary__item">
+                    <span className="summary__num">!</span>
+                    <span className="summary__text">요약이 비어 있습니다. 다시 분석해 주세요.</span>
+                  </li>
+                )}
+              </ol>
+
+              {result.action_point && (
+                <div className="action-point">
+                  <strong>바로 적용할 한 줄</strong>
+                  <p>{result.action_point}</p>
+                </div>
+              )}
+
+              <div className="tag-editor">
+                <h3 className="summary__heading">태그 (클릭 시 삭제)</h3>
+                <div className="tag-row">
+                  {(result.tags || []).map((tag) => (
+                    <button
+                      key={tag}
+                      type="button"
+                      className="tag-chip tag-chip--editable"
+                      onClick={() => void removeTag(tag)}
+                      disabled={tagSaving}
+                      title="클릭하여 삭제"
+                    >
+                      #{tag} ×
+                    </button>
+                  ))}
+                </div>
+                <div className="tag-add">
+                  <input
+                    type="text"
+                    value={tagInput}
+                    onChange={(e) => setTagInput(e.target.value)}
+                    placeholder="태그 추가 후 Enter"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void addTag();
+                      }
+                    }}
+                  />
+                  <button type="button" className="btn-secondary" onClick={() => void addTag()} disabled={tagSaving}>
+                    추가
+                  </button>
+                </div>
+              </div>
+
+              <div className="draft-actions">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => void openDraft('team_share', result.id ? [result.id] : undefined)}
+                >
+                  팀 공유용 요약
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => void openDraft('review_memo', result.id ? [result.id] : undefined)}
+                >
+                  기획/검토 메모
                 </button>
               </div>
+
+              <section className="related-section">
+                <div className="section__head">
+                  <h3 className="section__title">연관 지식</h3>
+                  {/* <span className="section__meta">왜 연결됐는지 표시</span> */}
+                </div>
+                {(result.related || []).length === 0 ? (
+                  <p className="hint">
+                    아직 연결된 지식이 없습니다. 샘플 4건을 불러오면 태그·내용 유사 연결이 바로 보입니다.
+                  </p>
+                ) : (
+                  <ul className="related-list">
+                    {(result.related || []).slice(0, 3).map((item) => (
+                      <li key={`related-${item.id}`}>
+                        <button
+                          type="button"
+                          className="related-card"
+                          onClick={() => void showArticleAsResult(item)}
+                        >
+                          <span className="related-card__title">{item.title}</span>
+                          <span className="related-card__meta">
+                            <span className="status-pill">{matchReasonLabel(item.match_reason)}</span>
+                            {item.shared_tags && item.shared_tags.length > 0 && (
+                              <span className="related-card__tags">
+                                {item.shared_tags.map((tag) => `#${tag}`).join(' ')}
+                              </span>
+                            )}
+                            {typeof item.score === 'number' && (
+                              <span>유사도 {(item.score * 100).toFixed(0)}%</span>
+                            )}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            </article>
+          )}
+        </main>
+
+        <aside className="demo-library">
+          <div className="library-sticky">
+            <div className="section__head">
+              <h2 className="section__title">지식 창고</h2>
+              <span className="section__meta">
+                {demoOnly ? `데모 ${articles.length}건` : `총 ${articleTotal || articles.length}건`}
+              </span>
+            </div>
+
+            <div className="library-mode">
+              <button
+                type="button"
+                className={`tag-chip${demoOnly ? ' is-active' : ''}`}
+                onClick={() => {
+                  setDemoOnly(true);
+                  void refreshLibrary({ q: libraryQuery, tag: activeTag, demoOnly: true });
+                }}
+              >
+                데모 샘플만
+              </button>
+              <button
+                type="button"
+                className={`tag-chip${!demoOnly ? ' is-active' : ''}`}
+                onClick={() => {
+                  setDemoOnly(false);
+                  void refreshLibrary({ q: libraryQuery, tag: activeTag, demoOnly: false });
+                }}
+              >
+                전체 보기
+              </button>
+            </div>
+
+            <form onSubmit={handleLibrarySearch} className="library-search">
+              <input
+                type="search"
+                placeholder="제목·요약·태그 검색"
+                value={libraryQuery}
+                onChange={(e) => setLibraryQuery(e.target.value)}
+              />
+              <button type="submit" className="btn-secondary" disabled={libraryLoading}>
+                검색
+              </button>
             </form>
 
-            {searchError && <p className="hint hint--error">{searchError}</p>}
+            <div className="tag-filter tag-filter--sticky">
+              <button
+                type="button"
+                className={`tag-chip${activeTag === null ? ' is-active' : ''}`}
+                onClick={() => void handleTagFilter(null)}
+              >
+                전체
+              </button>
+              {allTags.slice(0, 12).map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className={`tag-chip${activeTag === tag ? ' is-active' : ''}`}
+                  onClick={() => void handleTagFilter(tag)}
+                >
+                  #{tag}
+                </button>
+              ))}
+            </div>
 
-            {hasSearched && !searchError && searchResults && searchResults.length === 0 && (
-              <p className="hint">비슷한 저장된 요약이 없습니다. 아티클을 더 쌓아보세요.</p>
+            {selectedIds.length > 0 && (
+              <div className="bulk-actions bulk-actions--sticky">
+                <strong>선택한 {selectedIds.length}건</strong>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => void openDraft('review_memo', selectedIds)}
+                >
+                  기획/검토 메모
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => void openDraft('team_share', selectedIds)}
+                >
+                  팀 공유용 요약
+                </button>
+              </div>
             )}
 
-            {searchResults && searchResults.length > 0 && (
+            {filteredHint && <p className="hint hint--tight">필터: {filteredHint}</p>}
+            {libraryError && <p className="hint hint--error">{libraryError}</p>}
+          </div>
+
+          <div className="library-scroll">
+            {libraryLoading && articles.length === 0 ? (
+              <p className="hint">지식 창고를 불러오는 중…</p>
+            ) : articles.length === 0 ? (
+              <div className="empty-state empty-state--compact">
+                <p>저장된 지식이 없습니다. 샘플 4건을 불러와 보세요.</p>
+              </div>
+            ) : (
               <ul className="entry-list">
-                {searchResults.map((article) => (
-                  <li key={`search-${article.id}`}>
+                {articles.map((article) => (
+                  <li key={article.id} className="library-item">
+                    <label className="library-item__check">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.includes(article.id)}
+                        onChange={() => toggleSelect(article.id)}
+                      />
+                    </label>
                     <button
                       type="button"
-                      className={`entry${result?.id === article.id ? ' entry--active' : ''}`}
-                      onClick={() => handleSelectArticle(article)}
+                      className="entry"
+                      onClick={() => void showArticleAsResult(article)}
                     >
-                      <span className="entry__title">{article.title}</span>
+                      <span className="entry__title">
+                        {isSeedArticle(article) && <span className="seed-dot" title="데모 샘플" />}
+                        {article.title}
+                      </span>
                       <span className="entry__meta">
-                        <span className="status-pill">
-                          유사도 {(article.score * 100).toFixed(1)}%
-                        </span>
-                        <span className="entry__time">{formatKst(article.created_at)}</span>
-                        {article.tags.slice(0, 2).map((tag) => (
-                          <span key={tag} className="tag">
-                            #{tag}
+                        {(article.use_case || []).slice(0, 2).map((item) => (
+                          <span key={item} className="use-badge use-badge--sm">
+                            {item}
                           </span>
                         ))}
+                        <span className="entry__time">{formatKst(article.created_at)}</span>
+                      </span>
+                      <span className="entry__tags">
+                        {article.tags.slice(0, 4).map((tag) => `#${tag}`).join(' ')}
                       </span>
                     </button>
                   </li>
                 ))}
               </ul>
             )}
-          </section>
 
-          <section className="section section--grow">
-            <div className="section__head">
-              <h2 className="section__title">저장된 요약</h2>
-              <span className="section__meta">{articles.length}개</span>
-            </div>
-
-            {historyError && (
-              <div className="hint-row">
-                <p className="hint hint--error">{historyError}</p>
-                <button type="button" className="btn-secondary" onClick={() => void refreshArticles()}>
-                  다시 불러오기
-                </button>
-              </div>
-            )}
-
-            {!historyError && articles.length === 0 && (
-              <p className="hint">아직 저장된 요약이 없습니다. URL을 요약하면 여기에 쌓입니다.</p>
-            )}
-
-            <ul className="entry-list entry-list--scroll">
-              {articles.map((article) => (
-                <li key={article.id}>
-                  <button
-                    type="button"
-                    className={`entry${result?.id === article.id ? ' entry--active' : ''}`}
-                    onClick={() => handleSelectArticle(article)}
-                  >
-                    <span className="entry__title">{article.title}</span>
-                    <span className="entry__meta">
-                      <span className="entry__time">{formatKst(article.created_at)}</span>
-                      {article.tags.slice(0, 3).map((tag) => (
-                        <span key={tag} className="tag">
-                          #{tag}
-                        </span>
-                      ))}
-                    </span>
+            <details
+              className="rag-fold"
+              open={ragOpen}
+              onToggle={(e) => setRagOpen((e.target as HTMLDetailsElement).open)}
+            >
+              <summary>심화 · 지식에게 물어보기 (RAG)</summary>
+              <form onSubmit={handleAsk} className="search-form">
+                <div className="input-row">
+                  <input
+                    type="text"
+                    placeholder="예: Hybrid Search는 RAG 품질에 왜 중요한가요?"
+                    value={askQuestion}
+                    onChange={(e) => setAskQuestion(e.target.value)}
+                    required
+                    className="input-row__field"
+                  />
+                  <button type="submit" disabled={askLoading} className="input-row__submit">
+                    {askLoading ? '답변 중…' : '질문'}
                   </button>
-                </li>
-              ))}
-            </ul>
-          </section>
-        </aside>
-
-        <main className="pane pane--summary">
-          <section className="section">
-            <div className="section__head">
-              <h2 className="section__title">요약</h2>
-              <span className="section__meta">URL → 3줄 핵심</span>
-            </div>
-
-            <form onSubmit={handleSubmit} className="search-form">
-              <div className="input-row">
-                <input
-                  type="url"
-                  placeholder="URL을 입력해주세요."
-                  value={url}
-                  onChange={(e) => setUrl(e.target.value)}
-                  required
-                  className="input-row__field"
-                />
-                <button type="submit" disabled={loading} className="input-row__submit">
-                  {loading ? '요약 분석 중...' : '요약하기'}
-                </button>
-              </div>
-            </form>
-          </section>
-
-          {error && (
-            <div className="error-box">
-              <div>
-                <strong className="error-box__title">요약 실패</strong>
-                <span>{error}</span>
-              </div>
-            </div>
-          )}
-
-          {loading && (
-            <div className="loading-panel" aria-live="polite" aria-busy="true">
-              <div className="loading-panel__spinner" />
-              <div className="loading-panel__body">
-                <strong className="loading-panel__title">요약 진행 중</strong>
-                <p className="loading-panel__step">{SUMMARIZE_STEPS[loadingStep]}</p>
-                <ol className="loading-panel__list">
-                  {SUMMARIZE_STEPS.map((step, idx) => (
-                    <li
-                      key={step}
-                      className={
-                        idx < loadingStep
-                          ? 'is-done'
-                          : idx === loadingStep
-                            ? 'is-active'
-                            : undefined
-                      }
-                    >
-                      {step}
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            </div>
-          )}
-
-          {!loading && !result && !error && (
-            <>
-              <p className="preview-guide">
-                URL을 입력하면 아래와 같이 요약이 나타납니다.
-              </p>
-              <div className="result-card result-card--sample" aria-hidden="true">
-                <div className="result-card__header">
-                  <div className="result-card__meta">
-                    <span className="result-card__category">SUMMARY RESULT</span>
-                    <div className="result-card__meta-right">
-                      <span className="status-pill status-pill--fresh">미리보기</span>
-                    </div>
-                  </div>
-
-                  <h2 className="result-card__title">{SAMPLE_RESULT.title}</h2>
-
-                  <div className="tag-list">
-                    {SAMPLE_RESULT.tags.map((tag) => (
-                      <span key={tag} className="tag-list__item">
-                        #{tag}
-                      </span>
-                    ))}
-                  </div>
                 </div>
-
-                <div className="result-card__divider" />
-
-                <div>
-                  <h3 className="summary__heading">3줄 핵심 요약</h3>
-                  <div className="summary__list">
-                    {SAMPLE_RESULT.summary.map((line, idx) => (
-                      <div key={idx} className="summary__item">
-                        <span className="summary__num">{idx + 1}</span>
-                        <p className="summary__text">{line}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </>
-          )}
-
-          {result && !loading && (
-            <div className="result-card">
-              <div className="result-card__header">
-                <div className="result-card__meta">
-                  <span className="result-card__category">SUMMARY RESULT</span>
-                  <div className="result-card__meta-right">
-                    {result.cached ? (
-                      <span className="status-pill status-pill--cached">
-                        {cacheLabel(result.cache_source)}
-                      </span>
-                    ) : (
-                      <span className="status-pill status-pill--fresh">새로 요약</span>
-                    )}
-                    {result.created_at && (
-                      <span className="result-card__time">{formatKst(result.created_at)}</span>
-                    )}
-                  </div>
-                </div>
-
-                <h2 className="result-card__title">{result.title}</h2>
-
-                <div className="tag-list">
-                  {result.tags.map((tag) => (
-                    <span key={tag} className="tag-list__item">
-                      #{tag}
-                    </span>
-                  ))}
-                </div>
-              </div>
-
-              <div className="result-card__divider" />
-
-              <div>
-                <h3 className="summary__heading">3줄 핵심 요약</h3>
-                <div className="summary__list">
-                  {result.summary.map((line, idx) => (
-                    <div key={idx} className="summary__item">
-                      <span className="summary__num">{idx + 1}</span>
-                      <p className="summary__text">{line}</p>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div className="result-card__actions">
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={loading || !url.trim()}
-                  onClick={() => void handleForceRefresh()}
-                >
-                  강제 재요약
-                </button>
-              </div>
-            </div>
-          )}
-
-          <section className="section rag-section">
-            <div className="section__head">
-              <h2 className="section__title">지식에게 물어보기</h2>
-              <span className="section__meta">RAG</span>
-            </div>
-
-            <form onSubmit={handleAsk} className="search-form">
-              <div className="input-row">
-                <input
-                  type="text"
-                  placeholder="예: Redis TTL은 왜 중요한가요?"
-                  value={askQuestion}
-                  onChange={(e) => setAskQuestion(e.target.value)}
-                  required
-                  className="input-row__field"
-                />
-                <button type="submit" disabled={askLoading} className="input-row__submit">
-                  {askLoading ? '답변 중...' : '질문하기'}
-                </button>
-              </div>
-            </form>
-
-            {askError && <p className="hint hint--error">{askError}</p>}
-
-            {askLoading && !askResult && (
-              <div className="loading-panel" aria-live="polite" aria-busy="true">
-                <div className="loading-panel__spinner" />
-                <div className="loading-panel__body">
-                  <strong className="loading-panel__title">RAG 진행 중</strong>
-                  <p className="loading-panel__step">관련 지식을 검색하고 답변을 생성하는 중…</p>
-                </div>
-              </div>
-            )}
-
-            {askResult && (
-              <div className="result-card rag-card">
-                <div className="result-card__meta">
-                  <span className="result-card__category">RAG ANSWER</span>
-                  <div className="result-card__meta-right">
-                    {askLoading ? (
-                      <span className="status-pill status-pill--fresh">스트리밍 중</span>
-                    ) : askResult.cached ? (
-                      <span className="status-pill status-pill--cached">
-                        {cacheLabel(askResult.cache_source)}
-                        {askResult.cache_score != null
-                          ? ` ${(askResult.cache_score * 100).toFixed(1)}%`
-                          : ''}
-                      </span>
-                    ) : (
-                      <span className="status-pill status-pill--fresh">
-                        출처 {askResult.sources.length}개
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <p
-                  className={`rag-answer${askLoading ? ' rag-answer--streaming' : ''}`}
-                  aria-live="polite"
-                >
-                  {askResult.answer || (askLoading ? '답변 생성 중…' : '')}
-                </p>
-
-                {askResult.sources.length > 0 && (
-                  <>
-                    <div className="result-card__divider" />
-                    <h3 className="summary__heading">참고한 지식</h3>
-                    <ul className="entry-list">
+              </form>
+              {askError && <p className="hint hint--error">{askError}</p>}
+              {askLoading && !askResult && (
+                <p className="hint">관련 지식을 검색하고 답변을 생성합니다…</p>
+              )}
+              {askResult && (
+                <div className="rag-mini">
+                  <p className={`rag-answer${askLoading ? ' rag-answer--streaming' : ''}`}>
+                    {askResult.answer || '답변 생성 중…'}
+                  </p>
+                  {askResult.sources.length > 0 && (
+                    <ul className="related-list">
                       {askResult.sources.map((source, idx) => (
-                        <li key={`ask-source-${source.id}`}>
+                        <li key={`ask-${source.id}`}>
                           <button
                             type="button"
-                            className="entry"
-                            onClick={() => handleSelectArticle(source)}
+                            className="related-card"
+                            onClick={() => void showArticleAsResult(source)}
                           >
-                            <span className="entry__title">
+                            <span className="related-card__title">
                               [{idx + 1}] {source.title}
-                            </span>
-                            <span className="entry__meta">
-                              <span className="status-pill">
-                                유사도 {(source.score * 100).toFixed(1)}%
-                              </span>
-                              <span className="entry__time">{formatKst(source.created_at)}</span>
                             </span>
                           </button>
                         </li>
                       ))}
                     </ul>
-                  </>
-                )}
-              </div>
-            )}
-          </section>
-        </main>
+                  )}
+                </div>
+              )}
+            </details>
+          </div>
+        </aside>
       </div>
+
+      {draftOpen && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setDraftOpen(false)}>
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="재사용 초안"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal__head">
+              <h3>{draft?.title || '초안 생성 중…'}</h3>
+              <div className="modal__head-actions">
+                {draft && (
+                  <button type="button" className="btn-primary" onClick={() => void copyDraft()}>
+                    {copied ? '복사됨 ✓' : '원클릭 복사'}
+                  </button>
+                )}
+                <button type="button" className="btn-ghost" onClick={() => setDraftOpen(false)}>
+                  닫기
+                </button>
+              </div>
+            </div>
+            {draftLoading && <p className="hint">초안을 구성하는 중…</p>}
+            {draft && (
+              <pre className="modal__body">{draft.format === 'team_share' ? renderShareBody(draft.content) : draft.content}</pre>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

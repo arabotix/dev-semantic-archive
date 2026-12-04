@@ -11,29 +11,23 @@ LLM 호출 비용을 줄이기 위해 <strong>SQLite(영구 저장) + Redis(시�
 ## 현재 아키텍처
 
 ```
-URL 요청
-  → SQLite URL 캐시 HIT?
-       ├─ HIT  → 저장된 요약 즉시 반환
-       └─ MISS → 크롤링
-                    → Redis 시맨틱 캐시 (유사 아티클 HIT?)
-                         ├─ HIT  → 캐시된 요약 반환 (Claude 생략)
-                         └─ MISS → Claude 요약
-                                      → SQLite 저장
-                                      → Redis 적재
+URL / 붙여넣기
+  → extract (본문 추출, 실패 시 Fallback)
+  → analyze (스키마 검증: 3줄 요약·태그·use_case·action_point)
+  → save + embedding (즉시 저장)
+  → related (공통 태그 / 유사도)
 
-지식 검색 / RAG
-  → (Ask) Redis 시맨틱 캐시 (유사 질문 HIT?)
-       ├─ HIT  → 캐시된 답변 반환
-       └─ MISS → 질의 임베딩 → top-k 검색 → Claude 답변 스트리밍
-                    → Redis에 질문·답변 캐시
+재사용
+  → 팀 공유용 초안 / 기획·기술 검토 메모 → 원클릭 복사
+  → (심화) RAG 스트리밍 질의응답 + Redis 시맨틱 캐시
 ```
 
 | 계층 | 역할 |
 |------|------|
-| **SQLite** | 아티클·요약·태그·임베딩 영구 저장, 동일 URL 재사용 |
-| **로컬 임베딩** | `paraphrase-multilingual-MiniLM-L12-v2` + cosine 검색 |
-| **Claude API** | 요약·태그 생성, RAG 답변 스트리밍 |
-| **RAG** | 검색 결과 기반 질의응답 + 출처 |
+| **SQLite** | 아티클·요약·태그·use_case·action_point·임베딩 영구 저장 |
+| **로컬 임베딩** | `paraphrase-multilingual-MiniLM-L12-v2` + 연관 지식/검색 |
+| **Claude API** | 구조화 분석 + RAG 답변 스트리밍 |
+| **RAG** | 검색 결과 기반 질의응답 + 출처 (접이식) |
 | **Redis** | 유사 요청/질문 시맨틱 캐시 |
 
 ## Tech Stack
@@ -49,18 +43,18 @@ URL 요청
 ## 핵심 기능
 
 ### 현재
-1. 아티클 URL 크롤링 (제목·본문 추출)
-2. Claude 기반 3줄 요약 + 기술 태그 생성
-3. React UI (좌: 지식 검색·이력 / 우: 요약·RAG)
-4. `.env` 기반 API Key 관리
-5. **SQLite 연동** — 동일 URL 재요청 시 DB 재사용, 이력 조회 (`GET /api/articles`)
-6. **벡터 임베딩 검색** — 요약 임베딩 저장, 자연어 검색 (`GET /api/search`)
-7. **RAG 질의응답** — 관련 요약 retrieval 후 Claude 답변 스트리밍 + 출처 (`POST /api/ask`, `POST /api/ask/stream`)
-8. **Redis 시맨틱 캐시** — 유사 아티클/질문 HIT 시 LLM 재호출 생략
+1. **파이프라인 분리** — `extract → analyze → save` (`/api/extract`, `/api/analyze`)
+2. **스키마 검증 분석** — 3줄 요약, 태그 3~5, use_case, action_point + 기존 태그 재사용
+3. **본문 Fallback** — 크롤링 실패 시 붙여넣기 분석
+4. **발표용 UI** — 상단 입력 / 중단 결과 / 우측 지식 창고
+5. **연관 지식** — 공통 태그·임베딩 유사도 즉시 표시
+6. **재사용 초안** — 팀 공유용 / 검토 메모 + 원클릭 복사 (`POST /api/drafts`)
+7. **샘플 시드** — 발표용 4건 upsert + 임베딩 (`POST /api/demo/seed`)
+8. **태그 필터·편집** — 창고 필터 칩, 결과 카드 태그 PATCH
+9. **RAG 스트리밍 + Redis 시맨틱 캐시** — 접이식 심화 기능으로 유지
 
 ### 예정
 1. 검색 UX·유사도 임계값·임베딩 모델 재평가
-2. (고민) `rag_pipeline` 단계 분리 리팩터링
 
 ## 실행 방법 (Local)
 
@@ -121,12 +115,17 @@ llm-app/
 ├── backend/
 │   ├── app/
 │   │   ├── main.py          # FastAPI 엔드포인트
-│   │   ├── db.py            # SQLite 저장/조회
-│   │   ├── embeddings.py    # 로컬 sentence-transformers 임베딩
-│   │   ├── rag.py           # RAG 질의응답 (스트리밍 포함)
-│   │   ├── semantic_cache.py # Redis 시맨틱 캐시
-│   │   ├── scraper.py       # URL 크롤링
-│   │   └── summarizer.py    # Claude 요약·태그
+│   │   ├── config.py        # 환경설정
+│   │   ├── schemas.py       # Pydantic 분석/API 스키마
+│   │   ├── db.py            # SQLite 저장/조회 (+마이그레이션)
+│   │   ├── scraper.py       # URL 본문 추출
+│   │   ├── analyzer.py      # 구조화 AI 분석
+│   │   ├── related.py       # 연관 지식
+│   │   ├── drafts.py        # 공유/검토 초안
+│   │   ├── demo_seed.py     # 발표용 샘플 시드
+│   │   ├── embeddings.py    # 로컬 임베딩
+│   │   ├── rag.py           # RAG 질의응답 (스트리밍)
+│   │   └── semantic_cache.py # Redis 시맨틱 캐시
 │   ├── data/                # archive.db (로컬, git 제외)
 │   ├── test/
 │   └── requirements.txt

@@ -21,10 +21,21 @@ def get_model() -> Any:
     return _model
 
 
-def build_embedding_text(title: str, summary: list[str], tags: list[str]) -> str:
+def build_embedding_text(
+    title: str,
+    summary: list[str],
+    tags: list[str],
+    *,
+    use_case: list[str] | None = None,
+    action_point: str = "",
+) -> str:
     parts = [title.strip(), *[line.strip() for line in summary if line.strip()]]
     if tags:
         parts.append(" ".join(tag.strip() for tag in tags if tag.strip()))
+    if use_case:
+        parts.append(" ".join(item.strip() for item in use_case if item.strip()))
+    if action_point.strip():
+        parts.append(action_point.strip())
     return "\n".join(parts)
 
 
@@ -33,8 +44,23 @@ def embed_text(text: str) -> list[float]:
     return vector.tolist()
 
 
-def embed_article(title: str, summary: list[str], tags: list[str]) -> list[float]:
-    return embed_text(build_embedding_text(title, summary, tags))
+def embed_article(
+    title: str,
+    summary: list[str],
+    tags: list[str],
+    *,
+    use_case: list[str] | None = None,
+    action_point: str = "",
+) -> list[float]:
+    return embed_text(
+        build_embedding_text(
+            title,
+            summary,
+            tags,
+            use_case=use_case,
+            action_point=action_point,
+        )
+    )
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:

@@ -79,6 +79,9 @@ def upsert_article_cache(article: dict, embedding: list[float]) -> None:
         "title": article["title"],
         "summary": article["summary"],
         "tags": article["tags"],
+        "use_case": article.get("use_case") or [],
+        "action_point": article.get("action_point") or "",
+        "source_type": article.get("source_type") or "url",
         "created_at": article["created_at"],
         "embedding": embedding,
     }
