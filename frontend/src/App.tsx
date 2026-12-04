@@ -577,12 +577,12 @@ function App() {
     <div className="app" data-theme={theme}>
       <header className="topbar">
         <div className="topbar__copy">
-          <div className="app__badge">사내 생성형 AI 업무혁신 데모</div>
+          <div className="app__badge">링크래프트 (Link + Craft)</div>
           <h1 className="app__title">
-            자료 하나면 <span className="app__highlight">추출 → 저장 → 재사용</span>
+            흘러가는 링크를 당신만의 <span className="app__highlight">지식 엔진</span>으로
           </h1>
           <p className="app__subtitle">
-            개발·기획·운영 누구나 URL이나 텍스트를 넣으면, 연관 지식과 공유/검토 초안까지 바로 만듭니다.
+            기획부터 개발, 운영까지. 흩어진 아티클을 팀이 바로 쓰는 지식과 문서 초안으로 바꿉니다.
           </p>
         </div>
         <button
