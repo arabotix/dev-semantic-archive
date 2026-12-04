@@ -1,23 +1,34 @@
 from __future__ import annotations
 
+from threading import Lock
 from typing import Any
+
+from backend.app.config import EMBEDDINGS_ENABLED
 
 MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
 _model: Any | None = None
+_model_lock = Lock()
 
 
 def get_embedding_model_name() -> str:
     return MODEL_NAME
 
 
+def embeddings_enabled() -> bool:
+    return EMBEDDINGS_ENABLED
+
+
 def get_model() -> Any:
     global _model
-    if _model is None:
-        # Lazy import: torch/sentence-transformers are heavy and slow startup.
-        from sentence_transformers import SentenceTransformer
+    if _model is not None:
+        return _model
+    with _model_lock:
+        if _model is None:
+            # Lazy import: torch/sentence-transformers are heavy and slow startup.
+            from sentence_transformers import SentenceTransformer
 
-        _model = SentenceTransformer(MODEL_NAME)
+            _model = SentenceTransformer(MODEL_NAME)
     return _model
 
 
@@ -39,7 +50,9 @@ def build_embedding_text(
     return "\n".join(parts)
 
 
-def embed_text(text: str) -> list[float]:
+def embed_text(text: str) -> list[float] | None:
+    if not embeddings_enabled():
+        return None
     vector = get_model().encode(text, normalize_embeddings=True)
     return vector.tolist()
 
@@ -51,7 +64,9 @@ def embed_article(
     *,
     use_case: list[str] | None = None,
     action_point: str = "",
-) -> list[float]:
+) -> list[float] | None:
+    if not embeddings_enabled():
+        return None
     return embed_text(
         build_embedding_text(
             title,

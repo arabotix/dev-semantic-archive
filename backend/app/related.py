@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from backend.app.config import RELATED_LIMIT, RELATED_MIN_SCORE
-from backend.app.db import list_articles_with_embeddings
+from backend.app.db import list_articles_for_embedding
 from backend.app.embeddings import cosine_similarity, get_embedding_model_name
 
 
@@ -16,7 +16,8 @@ def find_related_articles(
     """공통 태그 또는 임베딩 유사도로 연관 지식을 찾습니다."""
     try:
         model_name = get_embedding_model_name()
-        candidates = list_articles_with_embeddings(model_name)
+        # 벡터가 아직 없는 글도 태그 연관은 바로 보여 준다.
+        candidates = list_articles_for_embedding(current_model=model_name, missing_only=False)
     except Exception as exc:
         print(f"[related] embedding lookup skipped: {exc}")
         return []

@@ -7,7 +7,7 @@ const API_BASE = import.meta.env.DEV ? 'http://127.0.0.1:8000' : '';
 const ANALYZE_STEPS = [
   '본문을 추출하는 중…',
   '구조화 분석(요약·태그·활용) 중…',
-  '저장·임베딩·연관 지식 연결 중…',
+  '요약을 저장하는 중…',
 ] as const;
 
 interface ArticleItem {

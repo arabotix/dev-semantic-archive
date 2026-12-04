@@ -34,6 +34,7 @@ from backend.app.embeddings import (
     build_embedding_text,
     cosine_similarity,
     embed_article,
+    embeddings_enabled,
     embed_text,
     get_embedding_model_name,
 )
@@ -106,8 +107,10 @@ def retrieve_articles(
     limit: int = 5,
     min_score: float = SEARCH_DEFAULT_MIN_SCORE,
 ) -> list[SearchResultItem]:
-    model_name = get_embedding_model_name()
     query_vec = embed_text(query)
+    if not query_vec:
+        return []
+    model_name = get_embedding_model_name()
     candidates = list_articles_with_embeddings(model_name)
 
     scored: list[SearchResultItem] = []
@@ -138,6 +141,8 @@ def retrieve_articles(
 
 
 def backfill_embeddings() -> int:
+    if not embeddings_enabled():
+        return 0
     model_name = get_embedding_model_name()
     pending = list_articles_for_embedding(current_model=model_name, missing_only=True)
     for article in pending:
@@ -168,15 +173,8 @@ def _persist_analysis(
     url: str,
     analysis,
     source_type: str,
-) -> tuple[dict, list[float]]:
-    model_name = get_embedding_model_name()
-    vector = embed_article(
-        analysis.title,
-        analysis.summary_lines,
-        analysis.tags,
-        use_case=analysis.use_case,
-        action_point=analysis.action_point,
-    )
+) -> tuple[dict, list[float] | None]:
+    """요약만 저장합니다. 이 요청에서 임베딩 모델을 올리면 512MB 프로세스가 죽습니다."""
     saved = save_article(
         url=url,
         title=analysis.title,
@@ -185,11 +183,10 @@ def _persist_analysis(
         use_case=analysis.use_case,
         action_point=analysis.action_point,
         source_type=source_type,
-        embedding=vector,
-        embedding_model=model_name,
+        embedding=None,
+        embedding_model=None,
     )
-    upsert_article_cache(saved, vector)
-    return saved, vector
+    return saved, None
 
 
 def _analyze_and_store(
@@ -323,8 +320,9 @@ def patch_article_tags(article_id: int, request: TagUpdateRequest):
             use_case=updated.get("use_case") or [],
             action_point=updated.get("action_point") or "",
         )
-        update_article_embedding(article_id, vector, model_name)
-        upsert_article_cache(updated, vector)
+        if vector:
+            update_article_embedding(article_id, vector, model_name)
+            upsert_article_cache(updated, vector)
     except Exception as exc:
         print(f"[tags] embedding refresh failed for {article_id}: {exc}")
 
@@ -392,7 +390,7 @@ def ask_knowledge(request: AskRequest):
 
     try:
         question_embedding = embed_text(question)
-        cached = find_similar_ask(question_embedding)
+        cached = find_similar_ask(question_embedding) if question_embedding else None
         if cached is not None:
             payload, score = cached
             sources = [
@@ -413,7 +411,8 @@ def ask_knowledge(request: AskRequest):
         )
         source_payloads = [source.model_dump() for source in sources]
         answer = answer_question(question, source_payloads)
-        cache_ask_result(question, question_embedding, answer, source_payloads)
+        if question_embedding:
+            cache_ask_result(question, question_embedding, answer, source_payloads)
         return AskResponse(
             answer=answer,
             sources=sources,
@@ -440,7 +439,7 @@ def ask_knowledge_stream(request: AskRequest):
     def event_stream() -> Iterator[str]:
         try:
             question_embedding = embed_text(question)
-            cached = find_similar_ask(question_embedding)
+            cached = find_similar_ask(question_embedding) if question_embedding else None
             if cached is not None:
                 payload, score = cached
                 sources = [
@@ -483,7 +482,7 @@ def ask_knowledge_stream(request: AskRequest):
                 yield _sse({"type": "token", "text": text})
 
             answer = "".join(chunks).strip()
-            if answer:
+            if answer and question_embedding:
                 cache_ask_result(question, question_embedding, answer, source_payloads)
             yield _sse({"type": "done"})
         except Exception as exc:
@@ -579,14 +578,14 @@ def analyze_and_save(request: AnalyzeRequest):
                 title = scraped.get("title") or title or "제목 없음"
                 content = scraped.get("content") or ""
 
-            if not request.force:
+            if not request.force and is_redis_available():
                 probe_text = build_embedding_text(
                     title or url,
                     [content[:500]],
                     [],
                 )
                 probe_embedding = embed_text(probe_text)
-                similar = find_similar_article(probe_embedding)
+                similar = find_similar_article(probe_embedding) if probe_embedding else None
                 if similar is not None:
                     article, score = similar
                     related = find_related_articles(
@@ -664,7 +663,7 @@ def summarize(request: SummarizeRequest):
 
 @app.post("/api/demo/seed", response_model=SeedResponse)
 def seed_demo():
-    """발표용 샘플 지식 4건을 upsert(+임베딩)합니다."""
+    """발표용 샘플 지식 4건을 바로 저장합니다. 임베딩 모델은 이 요청에서 올리지 않습니다."""
     try:
         result = seed_demo_articles()
         return SeedResponse(

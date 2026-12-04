@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 from backend.app.db import get_article_by_url, save_article
-from backend.app.embeddings import embed_article, get_embedding_model_name
-from backend.app.semantic_cache import upsert_article_cache
 
 SEED_URL_PREFIX = "https://demo.dev-semantic-archive.local/seed/"
 
@@ -63,21 +61,13 @@ SEED_ARTICLES: list[dict] = [
 
 
 def seed_demo_articles() -> dict:
-    """발표용 샘플 4건을 upsert하고 임베딩까지 생성합니다."""
-    model_name = get_embedding_model_name()
+    """발표용 샘플 4건을 바로 저장합니다. 임베딩은 응답 뒤에 채웁니다."""
     inserted = 0
     updated = 0
     articles: list[dict] = []
 
     for item in SEED_ARTICLES:
         existed = get_article_by_url(item["url"]) is not None
-        vector = embed_article(
-            item["title"],
-            item["summary"],
-            item["tags"],
-            use_case=item["use_case"],
-            action_point=item["action_point"],
-        )
         saved = save_article(
             url=item["url"],
             title=item["title"],
@@ -86,13 +76,9 @@ def seed_demo_articles() -> dict:
             use_case=item["use_case"],
             action_point=item["action_point"],
             source_type=item["source_type"],
-            embedding=vector,
-            embedding_model=model_name,
+            embedding=None,
+            embedding_model=None,
         )
-        try:
-            upsert_article_cache(saved, vector)
-        except Exception as exc:
-            print(f"[seed] redis upsert skipped: {exc}")
         articles.append(saved)
         if existed:
             updated += 1
