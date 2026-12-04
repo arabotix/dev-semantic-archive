@@ -8,7 +8,7 @@ from threading import Thread
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from backend.app.analyzer import analyze_article
 from backend.app.config import (
@@ -263,6 +263,12 @@ def _frontend_file(relative_path: str) -> Path | None:
     if candidate.is_file():
         return candidate
     return None
+
+
+@app.head("/")
+def head_root():
+    """Render 상태 확인은 HEAD / 를 보냅니다. GET만 있으면 405가 나고 인스턴스가 재시작됩니다."""
+    return Response(status_code=200)
 
 
 @app.get("/")
